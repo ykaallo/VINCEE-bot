@@ -1,4 +1,4 @@
-import os, json, asyncio, threading, requests, base64
+import os, json, asyncio, threading, requests
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -13,9 +13,7 @@ GEMINI_KEY = os.environ["GEMINI_API_KEY"]
 MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 SYSTEM = os.environ.get("SYSTEM_PROMPT", "Answer briefly. If unsure, say: wait a minute")
 TZ = ZoneInfo(os.environ.get("TIMEZONE", "Africa/Addis_Ababa"))
-FUN_SYSTEM = ("You are VINCE, a fun and witty assistant. Answer any question briefly. "
-              "If an image is sent, look at it carefully and answer about it.")
-MAX_IMAGE_BYTES = 15 * 1024 * 1024  # inline image limit safety
+FUN_SYSTEM = "You are VINCE, a fun and witty assistant. Answer any question briefly."
 
 def norm(s):
     s = s.strip().lower()
@@ -45,32 +43,24 @@ def is_active():
     now = datetime.now(TZ)
     return now.weekday() == 6 and state["start"] <= now.hour < state["end"]
 
-def ask_ai(question, system=None, image=None, mime=None):
-    """image = raw bytes (optional), mime = e.g. 'image/jpeg'"""
+def ask_ai(question, system=None):
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
-    parts = []
-    if image:
-        parts.append({"inline_data": {
-            "mime_type": mime or "image/jpeg",
-            "data": base64.b64encode(image).decode("ascii"),
-        }})
-    parts.append({"text": question})
     body = {
         "system_instruction": {"parts": [{"text": system or SYSTEM}]},
-        "contents": [{"role": "user", "parts": parts}],
+        "contents": [{"role": "user", "parts": [{"text": question}]}],
         "tools": [{"google_search": {}}],
         "generationConfig": {"temperature": 0},
     }
     h = {"x-goog-api-key": GEMINI_KEY}
-    r = requests.post(url, headers=h, json=body, timeout=90)
+    r = requests.post(url, headers=h, json=body, timeout=60)
     if r.status_code != 200:
         body.pop("tools")
-        r = requests.post(url, headers=h, json=body, timeout=90)
+        r = requests.post(url, headers=h, json=body, timeout=60)
     if r.status_code != 200:
         return None
     try:
-        out = r.json()["candidates"][0]["content"]["parts"]
-        return "".join(p.get("text", "") for p in out).strip() or None
+        parts = r.json()["candidates"][0]["content"]["parts"]
+        return "".join(p.get("text", "") for p in parts).strip() or None
     except Exception:
         return None
 
@@ -223,43 +213,14 @@ async def handler(event):
             except Exception:
                 pass
 
-def image_mime(event):
-    """Return a mime type if the message carries an image, else None."""
-    if event.photo:
-        return "image/jpeg"
-    f = event.file
-    if f and f.mime_type and f.mime_type.startswith("image/"):
-        return f.mime_type
-    return None
-
 @bot_client.on(events.NewMessage(incoming=True))
 async def fun(event):
     if not event.is_private:
         return
-    text = (event.raw_text or "").strip()
-    if text.startswith("/start"):
-        await event.reply("Send me any question, or a photo (add a caption to ask about it).")
+    if event.raw_text.startswith("/start"):
+        await event.reply("Send me any question.")
         return
-
-    mime = image_mime(event)
-    img = None
-    if mime:
-        if event.file and event.file.size and event.file.size > MAX_IMAGE_BYTES:
-            await event.reply("That image is too big. Send a smaller one.")
-            return
-        try:
-            img = await event.download_media(file=bytes)
-        except Exception:
-            img = None
-        if not img:
-            await event.reply("wait a minute")
-            return
-        if not text:
-            text = "Describe this image and answer any question it contains."
-    elif not text:
-        return
-
-    answer = await asyncio.to_thread(ask_ai, text, FUN_SYSTEM, img, mime)
+    answer = await asyncio.to_thread(ask_ai, event.raw_text, FUN_SYSTEM)
     await event.reply((answer or "wait a minute")[:4000])
 
 async def main():
@@ -269,4 +230,3 @@ async def main():
     await client.run_until_disconnected()
 
 client.loop.run_until_complete(main())
-                
