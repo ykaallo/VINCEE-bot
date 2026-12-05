@@ -1,4 +1,6 @@
 import os, json, asyncio, threading, requests
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
@@ -6,20 +8,35 @@ from telethon.sessions import StringSession
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 SESSION = os.environ["SESSION_STRING"]
+BOT_TOKEN = os.environ["BOT_TOKEN"]
 GEMINI_KEY = os.environ["GEMINI_API_KEY"]
 MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 SYSTEM = os.environ.get("SYSTEM_PROMPT", "Answer briefly. If unsure, say: wait a minute")
+TZ = ZoneInfo(os.environ.get("TIMEZONE", "Africa/Addis_Ababa"))
+FUN_SYSTEM = "You are VINCE, a fun and witty assistant. Answer any question briefly."
 
 state = {
     "allowed": [x.strip().lower() for x in os.environ.get("ALLOWED_CHATS", "").split(",") if x.strip()],
     "target": os.environ.get("TARGET_CHAT", "").strip().lstrip("@"),
+    "mode": "auto",   # auto = Sunday evening only, on = always, off = never
+    "start": 17,      # Sunday window start hour
+    "end": 24,        # Sunday window end hour
 }
 cfg_msg = None
 
-def ask_ai(question):
+def is_active():
+    m = state["mode"]
+    if m == "on":
+        return True
+    if m == "off":
+        return False
+    now = datetime.now(TZ)
+    return now.weekday() == 6 and state["start"] <= now.hour < state["end"]
+
+def ask_ai(question, system=None):
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
     body = {
-        "system_instruction": {"parts": [{"text": SYSTEM}]},
+        "system_instruction": {"parts": [{"text": system or SYSTEM}]},
         "contents": [{"role": "user", "parts": [{"text": question}]}],
         "tools": [{"google_search": {}}],
         "generationConfig": {"temperature": 0},
@@ -47,6 +64,7 @@ threading.Thread(
     daemon=True).start()
 
 client = TelegramClient(StringSession(SESSION), API_ID, API_HASH)
+bot_client = TelegramClient(StringSession(), API_ID, API_HASH)
 
 async def load():
     global cfg_msg
@@ -70,6 +88,12 @@ async def save():
             pass
     cfg_msg = await client.send_message("me", txt)
 
+def status_text():
+    return (f"Watching: {', '.join(state['allowed']) or 'nothing'}\n"
+            f"Target: {state['target'] or 'not set'}\n"
+            f"Mode: {state['mode']} (auto = Sunday {state['start']}:00-{state['end']}:00)\n"
+            f"Answering now: {'YES' if is_active() else 'NO'}")
+
 @client.on(events.NewMessage(chats="me"))
 async def commands(event):
     t = event.raw_text.strip()
@@ -91,14 +115,38 @@ async def commands(event):
         state["target"] = arg
         await save()
         msg = f"Target set: {arg}"
+    elif c == "/run":
+        state["mode"] = "on"
+        await save()
+        msg = "Bot is RUNNING (answers any time)."
+    elif c == "/close":
+        state["mode"] = "off"
+        await save()
+        msg = "Bot is CLOSED (no answers)."
+    elif c == "/auto":
+        state["mode"] = "auto"
+        await save()
+        msg = f"Auto mode: Sunday {state['start']}:00-{state['end']}:00 only."
+    elif c == "/hours":
+        try:
+            a, b = arg.split()
+            a, b = int(a), int(b)
+            assert 0 <= a < b <= 24
+            state["start"], state["end"] = a, b
+            await save()
+            msg = f"Sunday window: {a}:00-{b}:00"
+        except Exception:
+            msg = "Use: /hours 17 24 (start hour, end hour)"
     elif c == "/list":
-        msg = f"Watching: {', '.join(state['allowed']) or 'nothing'}\nTarget: {state['target'] or 'not set'}"
+        msg = status_text()
     else:
-        msg = "Commands: /add name, /remove name, /target username, /list"
+        msg = "Commands: /run, /close, /auto, /hours 17 24, /add name, /remove name, /target username, /list"
     await client.send_message("me", msg)
 
 @client.on(events.NewMessage(incoming=True))
 async def handler(event):
+    if not is_active():
+        return
     if not (event.is_channel or event.is_group):
         return
     if not state["allowed"] or not state["target"]:
@@ -114,8 +162,19 @@ async def handler(event):
     if answer:
         await client.send_message(state["target"], answer[:4000])
 
+@bot_client.on(events.NewMessage(incoming=True))
+async def fun(event):
+    if not event.is_private:
+        return
+    if event.raw_text.startswith("/start"):
+        await event.reply("Send me any question.")
+        return
+    answer = await asyncio.to_thread(ask_ai, event.raw_text, FUN_SYSTEM)
+    await event.reply((answer or "wait a minute")[:4000])
+
 async def main():
     await client.start()
+    await bot_client.start(bot_token=BOT_TOKEN)
     await load()
     await client.run_until_disconnected()
 
