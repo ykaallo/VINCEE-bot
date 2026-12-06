@@ -1,9 +1,12 @@
-import os, io, re, json, base64, asyncio, threading, requests
-from datetime import datetime
+import os, io, re, json, time, base64, hashlib, asyncio, threading, requests
+from datetime import datetime, timedelta
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
@@ -15,6 +18,10 @@ MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.6-27b")
 SYSTEM = os.environ.get("SYSTEM_PROMPT", "Answer briefly. If unsure, say: wait a minute")
 TZ = ZoneInfo(os.environ.get("TIMEZONE", "Africa/Addis_Ababa"))
+EXN_KEY = os.environ.get("EXN_API_KEY", "").strip()
+EXN_PRIV = os.environ.get("EXN_PRIVATE_KEY", "").strip()
+EXN_ACC = os.environ.get("EXN_ACCOUNT_ID", "").strip()
+EXN_HOST = os.environ.get("EXN_HOST", "https://api.exness.com").strip()
 MAX_MEM = 100
 
 VINCEY_SYSTEM = (
@@ -25,6 +32,19 @@ VINCEY_SYSTEM = (
     "You can see images they send, so react to them and discuss them naturally. "
     "Keep replies short and natural, like texting. "
     "If the user sincerely asks, you are an AI, and you never claim to be human."
+)
+
+PLAN_SYSTEM = (
+    "You convert a trading question into JSON. Today is {date} ({weekday}), Ethiopia time. "
+    "Weeks run Monday to Friday. On Saturday or Sunday, 'this week' means the Monday-Friday that "
+    "just ended, and 'last week' means the one before it. "
+    "If the question asks about the price, high, low, open, close, range or pip move of a market "
+    "instrument over some period, reply ONLY with JSON like: "
+    '{"price":true,"instrument":"<exact name from the list>","from":"YYYY-MM-DD","to":"YYYY-MM-DD",'
+    '"metric":"low|high|open|close|range|move","pip_size":<number or null>}. '
+    "'to' is the last day included. Pip size: gold XAUUSD 0.1, JPY pairs 0.01, other forex pairs "
+    "0.0001, otherwise null. If the question is not about market prices, reply ONLY {\"price\":false}. "
+    "Instruments: {list}"
 )
 
 def norm(s):
@@ -63,7 +83,7 @@ def is_active():
 
 # ---------------- AI (Gemini first, Groq as backup) ----------------
 
-def call_gemini(system, history, text, img, temp):
+def call_gemini(system, history, text, img, temp, search):
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
     contents = [{"role": h["role"], "parts": [{"text": h["text"]}]} for h in history]
     parts = [{"text": text}]
@@ -73,19 +93,20 @@ def call_gemini(system, history, text, img, temp):
     body = {
         "system_instruction": {"parts": [{"text": system}]},
         "contents": contents,
-        "tools": [{"google_search": {}}],
         "generationConfig": {"temperature": temp},
     }
+    if search:
+        body["tools"] = [{"google_search": {}}]
     h = {"x-goog-api-key": GEMINI_KEY}
     try:
         r = requests.post(url, headers=h, json=body, timeout=90)
-        if r.status_code != 200:
+        if r.status_code != 200 and "tools" in body:
             body.pop("tools")
             r = requests.post(url, headers=h, json=body, timeout=90)
         if r.status_code != 200:
             return None
-        parts = r.json()["candidates"][0]["content"]["parts"]
-        return "".join(p.get("text", "") for p in parts).strip() or None
+        ps = r.json()["candidates"][0]["content"]["parts"]
+        return "".join(p.get("text", "") for p in ps).strip() or None
     except Exception:
         return None
 
@@ -116,8 +137,8 @@ def call_groq(system, history, text, img, temp):
     except Exception:
         return None
 
-def ai(system, history, text, img=None, temp=0):
-    return (call_gemini(system, history, text, img, temp)
+def ai(system, history, text, img=None, temp=0, search=True):
+    return (call_gemini(system, history, text, img, temp, search)
             or call_groq(system, history, text, img, temp))
 
 async def get_image(event):
@@ -130,6 +151,217 @@ async def get_image(event):
     except Exception:
         pass
     return None, None
+
+# ---------------- Exness API (read-only prices) ----------------
+
+def b64u(raw):
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+_priv = None
+def load_priv():
+    global _priv
+    if _priv:
+        return _priv
+    s = EXN_PRIV.replace("\\n", "\n")
+    if "BEGIN" in s:
+        _priv = serialization.load_pem_private_key(s.encode(), password=None)
+    else:
+        h = "".join(s.split())
+        try:
+            raw = bytes.fromhex(h)
+        except ValueError:
+            raw = base64.urlsafe_b64decode(h + "=" * (-len(h) % 4))
+        _priv = Ed25519PrivateKey.from_private_bytes(raw[:32])
+    return _priv
+
+def exn_get(host, path):
+    ts = int(time.time() * 1000)
+    payload = {"api_key": EXN_KEY, "idempotency_key": "", "timestamp": ts,
+               "sign_version": 1, "method": "GET", "path": path,
+               "body_hash": b64u(hashlib.sha256(b"").digest())}
+    pb = json.dumps(payload, separators=(",", ":")).encode()
+    headers = {"EXN-API-KEY": EXN_KEY, "EXN-IDEMPOTENCY-KEY": "",
+               "EXN-TIMESTAMP": str(ts), "EXN-SIGN-VERSION": "1",
+               "EXN-DATA": b64u(pb), "EXN-SIGN": b64u(load_priv().sign(pb))}
+    return requests.get(host.rstrip("/") + path, headers=headers, timeout=30)
+
+def find_host(o):
+    if isinstance(o, str):
+        if o.startswith("http"):
+            return o
+        if re.match(r"^[\w.-]+\.exness[\w.-]*\.[a-z]+(:\d+)?$", o):
+            return "https://" + o
+    elif isinstance(o, dict):
+        for v in o.values():
+            r = find_host(v)
+            if r:
+                return r
+    elif isinstance(o, list):
+        for v in o:
+            r = find_host(v)
+            if r:
+                return r
+    return None
+
+_gateway = None
+def get_gateway():
+    global _gateway
+    if _gateway:
+        return _gateway
+    try:
+        r = exn_get(EXN_HOST, f"/v1/trading/access-point?account_id={EXN_ACC}")
+        if r.status_code == 200:
+            _gateway = find_host(r.json())
+    except Exception as e:
+        print("gateway error:", e)
+    return _gateway or EXN_HOST
+
+def names_from(o, out=None):
+    out = [] if out is None else out
+    if isinstance(o, str):
+        out.append(o)
+    elif isinstance(o, list):
+        for v in o:
+            names_from(v, out)
+    elif isinstance(o, dict):
+        for k in ("instrument", "name", "symbol", "instruments", "items", "data"):
+            if k in o:
+                names_from(o[k], out)
+    return out
+
+_instr = None
+def get_instruments():
+    global _instr
+    if _instr:
+        return _instr
+    r = exn_get(get_gateway(), f"/v1/configuration/accounts/{EXN_ACC}/instruments")
+    if r.status_code != 200:
+        raise RuntimeError(f"instruments {r.status_code}: {r.text[:200]}")
+    _instr = sorted(set(n for n in names_from(r.json()) if 0 < len(n) < 20))
+    return _instr
+
+def get_candles(instrument, d_from, d_to_excl):
+    q = urlencode({"instrument": instrument, "timeframe": "D1",
+                   "from": d_from + "T00:00:00Z", "to": d_to_excl + "T00:00:00Z",
+                   "price_type": "bid"})
+    r = exn_get(get_gateway(), f"/v1/market-data/accounts/{EXN_ACC}/candles?{q}")
+    if r.status_code != 200:
+        raise RuntimeError(f"candles {r.status_code}: {r.text[:200]}")
+    return r.json()
+
+def parse_candles(data):
+    arr = None
+    if isinstance(data, list):
+        arr = data
+    elif isinstance(data, dict):
+        for k in ("candles", "data", "items", "result"):
+            if isinstance(data.get(k), list):
+                arr = data[k]
+                break
+        if arr is None:
+            for v in data.values():
+                if isinstance(v, list):
+                    arr = v
+                    break
+    out = []
+    for c in arr or []:
+        if not isinstance(c, dict):
+            continue
+        src = c
+        if "high" not in c and "h" not in c:
+            for k in ("bid", "mid", "ask"):
+                if isinstance(c.get(k), dict):
+                    src = c[k]
+                    break
+        def g(*ks):
+            for k in ks:
+                if src.get(k) is not None:
+                    return float(src[k])
+            return None
+        h, l, o, cl = g("high", "h"), g("low", "l"), g("open", "o"), g("close", "c")
+        t = c.get("time") or c.get("timestamp") or c.get("t") or ""
+        if None not in (h, l, o, cl):
+            out.append((t, o, h, l, cl))
+    return sorted(out, key=lambda x: str(x[0]))
+
+def fmt(x):
+    return f"{x:.5f}".rstrip("0").rstrip(".")
+
+def exness_answer(question):
+    if not (EXN_KEY and EXN_PRIV and EXN_ACC):
+        return None
+    try:
+        names = get_instruments()
+    except Exception as e:
+        print("instruments error:", e)
+        names = []
+    now = datetime.now(TZ)
+    sysmsg = (PLAN_SYSTEM.replace("{date}", now.strftime("%Y-%m-%d"))
+              .replace("{weekday}", now.strftime("%A"))
+              .replace("{list}", ", ".join(names[:400]) or "unknown"))
+    out = ai(sysmsg, [], question, None, 0, False)
+    m = re.search(r"\{.*\}", out or "", re.S)
+    if not m:
+        return None
+    plan = json.loads(m.group(0))
+    if not plan.get("price"):
+        return None
+    inst, d1, d2 = plan["instrument"], plan["from"], plan["to"]
+    end_excl = (datetime.strptime(d2, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+    c = parse_candles(get_candles(inst, d1, end_excl))
+    if not c:
+        return None
+    hi, lo = max(x[2] for x in c), min(x[3] for x in c)
+    o, cl = c[0][1], c[-1][4]
+    pip = plan.get("pip_size")
+    metric = plan.get("metric", "low")
+    if metric == "low":
+        res = f"Lowest price: {fmt(lo)}"
+    elif metric == "high":
+        res = f"Highest price: {fmt(hi)}"
+    elif metric == "open":
+        res = f"Open: {fmt(o)}"
+    elif metric == "close":
+        res = f"Close: {fmt(cl)}"
+    elif metric == "range":
+        res = f"Range: {fmt(hi - lo)} (high {fmt(hi)}, low {fmt(lo)})"
+        if pip:
+            res += f" = {round((hi - lo) / pip)} pips"
+    else:
+        diff = o - cl
+        res = (f"{'Drop' if diff > 0 else 'Rise'}: {fmt(abs(diff))} "
+               f"(open {fmt(o)}, close {fmt(cl)})")
+        if pip:
+            res += f" = {round(abs(diff) / pip)} pips"
+    return f"{res} | {inst} {d1} to {d2} (Exness bid, daily)"
+
+def answer_question(text):
+    try:
+        a = exness_answer(text)
+        if a:
+            return a
+    except Exception as e:
+        print("exness error:", e)
+    return ai(SYSTEM, [], text, None, 0)
+
+def exness_test(instr):
+    lines = []
+    try:
+        lines.append("Gateway: " + get_gateway())
+        names = get_instruments()
+        lines.append(f"Instruments: {len(names)} e.g. {', '.join(names[:8])}")
+        d2 = (datetime.now(TZ) + timedelta(days=1)).strftime("%Y-%m-%d")
+        d1 = (datetime.now(TZ) - timedelta(days=7)).strftime("%Y-%m-%d")
+        data = get_candles(instr, d1, d2)
+        c = parse_candles(data)
+        lines.append(f"{instr} candles parsed: {len(c)}")
+        for x in c[-5:]:
+            lines.append(f"{x[0]} O{fmt(x[1])} H{fmt(x[2])} L{fmt(x[3])} C{fmt(x[4])}")
+        if not c:
+            lines.append("Raw: " + json.dumps(data)[:500])
+    except Exception as e:
+        lines.append("Error: " + str(e)[:400])
+    return "\n".join(lines)
 
 # ---------------- keep-alive web server ----------------
 
@@ -297,93 +529,15 @@ async def commands(event):
             state["start"], state["end"] = a, b
             await save()
             msg = f"Sunday window: {a}:00-{b}:00\n\n" + status_text()
+        elif c == "/exness":
+            msg = await asyncio.to_thread(exness_test, (tokens[0] if tokens else "USTEC").upper())
         elif c == "/list":
             msg = status_text()
         else:
             msg = ("Commands: /add watching, target | /remove watching | /clear | "
-                   "/run | /close | /auto | /hours 17 24 | /list")
+                   "/run | /close | /auto | /hours 17 24 | /exness USTEC | /list")
     except Exception as e:
         msg = f"Error: {e}"
-    await client.send_message("me", msg)
+    await client.send_message("me", msg[:4000])
 
-# ---------------- userbot: watches channels and groups ----------------
-
-@client.on(events.NewMessage(incoming=True))
-async def handler(event):
-    if not is_active():
-        return
-    if not (event.is_channel or event.is_group):
-        return
-    if not state["routes"]:
-        return
-    chat = await event.get_chat()
-    name = ((getattr(chat, "title", "") or "") + " " + (getattr(chat, "username", "") or "")).lower()
-    targets = []
-    for r in state["routes"]:
-        if r["watch"] in name and r["target"] not in targets:
-            targets.append(r["target"])
-    if not targets:
-        return
-    text = event.raw_text or ""
-    img = await get_image(event)
-    if img[0]:
-        prompt = ("This image was posted in a channel. If it contains a question, read it and "
-                  "answer it directly. If it contains no question, reply exactly: NO_QUESTION. "
-                  "Caption: " + text)
-        answer = await asyncio.to_thread(ai, SYSTEM, [], prompt, img, 0)
-        if not answer or "NO_QUESTION" in answer:
-            return
-    else:
-        if "?" not in text:
-            return
-        answer = await asyncio.to_thread(ai, SYSTEM, [], text, None, 0)
-        if not answer:
-            return
-    for g in targets:
-        try:
-            await client.send_message(g, answer[:4000])
-        except Exception:
-            pass
-
-# ---------------- VINCEY: the girlfriend bot ----------------
-
-@bot_client.on(events.NewMessage(incoming=True))
-async def vincey(event):
-    if not event.is_private:
-        return
-    cid = str(event.chat_id)
-    t = (event.raw_text or "").strip()
-    low = t.lower()
-    if low.startswith("/start"):
-        await event.reply("Hi love, it's Vincey. What's on your mind? 💕")
-        return
-    if low.startswith("/reset"):
-        memory.pop(cid, None)
-        touch()
-        await event.reply("Okay, fresh start, love. 💫")
-        return
-    img = await get_image(event)
-    if not t and not img[0]:
-        return
-    prompt = t or "Look at this image and react to it."
-    hist = memory.get(cid, [])
-    async with bot_client.action(event.chat_id, "typing"):
-        answer = await asyncio.to_thread(ai, VINCEY_SYSTEM, hist, prompt, img, 0.9)
-    if not answer:
-        await event.reply("wait a minute")
-        return
-    entry = prompt + (" [sent an image]" if img[0] else "")
-    memory[cid] = trim(hist + [{"role": "user", "text": entry},
-                               {"role": "model", "text": answer}])
-    touch()
-    await event.reply(answer[:4000])
-
-async def main():
-    await client.start()
-    await bot_client.start(bot_token=BOT_TOKEN)
-    await load()
-    await load_memory()
-    asyncio.create_task(memory_saver())
-    await client.run_until_disconnected()
-
-client.loop.run_until_complete(main())
+# ---------------- userbot: watches channels and groups --
