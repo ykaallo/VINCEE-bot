@@ -1,6 +1,6 @@
 import os, io, re, json, time, base64, hashlib, asyncio, threading, requests
 from datetime import datetime, timedelta
-from urllib.parse import urlencode
+from urllib.parse import urlencode, quote
 from zoneinfo import ZoneInfo
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -20,23 +20,16 @@ GEMINI_KEY = os.environ["GEMINI_API_KEY"]
 GROQ_KEY = os.environ.get("GROQ_API_KEY", "")
 MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.6-27b")
-IMG_MODEL = os.environ.get("GEMINI_IMAGE_MODEL", "gemini-2.5-flash-image")
-VINCEY_LOOK = os.environ.get(
-    "VINCEY_LOOK",
-    "Vincey, a sweet, friendly young woman with long dark wavy hair, warm brown eyes and a "
-    "gentle smile, wearing a cozy casual outfit (fully clothed), soft natural lighting, "
-    "realistic digital illustration")
-SYSTEM = os.environ.get(
-    "SYSTEM_PROMPT",
-    "Answer the question directly in 1-3 short sentences. This includes theory and definition "
-    "questions about trading and forex. Never refuse or ask for clarification. "
-    "If unsure, give your best guess.")
+SYSTEM = os.environ.get("SYSTEM_PROMPT", "Answer briefly. If unsure, give your best guess.")
 TZ = ZoneInfo(os.environ.get("TIMEZONE", "Africa/Addis_Ababa"))
 EXN_KEY = os.environ.get("EXN_API_KEY", "").strip()
 EXN_PRIV = os.environ.get("EXN_PRIVATE_KEY", "").strip()
 EXN_ACC = os.environ.get("EXN_ACCOUNT_ID", "").strip()
 EXN_HOST = os.environ.get("EXN_HOST", "https://api.exness.com").strip()
 MAX_MEM = 100
+UA = {"User-Agent": "VinceyBot/1.0 (telegram bot)"}
+WANT_IMG = re.compile(
+    r"\b(image|images|picture|pictures|pic|pics|photo|photos|look like|looks like|show me)\b", re.I)
 
 VINCEY_SYSTEM = (
     "You are Vincey, the user's loving, playful, caring online girlfriend, chatting on Telegram. "
@@ -44,7 +37,9 @@ VINCEY_SYSTEM = (
     "You remember the whole conversation: use earlier messages to understand what 'this', 'that', "
     "'it' or 'her' mean, and never ask the user to repeat what they already told you. "
     "You can see images they send, so react to them and discuss them naturally. "
-    "Keep replies short and natural, like texting. "
+    "The app automatically attaches real clickable links and web pictures to your replies when "
+    "they are useful, so never say you cannot show pictures or links, and never write links "
+    "yourself. Keep replies short and natural, like texting. "
     "If the user sincerely asks, you are an AI, and you never claim to be human."
 )
 
@@ -97,23 +92,7 @@ def is_active():
 
 # ---------------- AI (Gemini first, Groq as backup) ----------------
 
-def source_links(data, limit=3):
-    try:
-        chunks = data["candidates"][0]["groundingMetadata"]["groundingChunks"]
-    except Exception:
-        return ""
-    seen, lines = set(), []
-    for c in chunks:
-        w = c.get("web") or {}
-        u = w.get("uri")
-        if u and u not in seen:
-            seen.add(u)
-            lines.append(f"🔗 {w.get('title') or 'Link'}: {u}")
-        if len(lines) >= limit:
-            break
-    return ("\n\n" + "\n".join(lines)) if lines else ""
-
-def call_gemini(system, history, text, img, temp, search, links=False):
+def gemini_full(system, history, text, img, temp, search):
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
     contents = [{"role": h["role"], "parts": [{"text": h["text"]}]} for h in history]
     parts = [{"text": text}]
@@ -125,26 +104,32 @@ def call_gemini(system, history, text, img, temp, search, links=False):
         "contents": contents,
         "generationConfig": {"temperature": temp},
     }
+    if search:
+        body["tools"] = [{"google_search": {}}]
     h = {"x-goog-api-key": GEMINI_KEY}
-    # try with Google Search first, then again without it
-    for use_search in ([True, False] if search else [False]):
-        b = dict(body)
-        if use_search:
-            b["tools"] = [{"google_search": {}}]
-        try:
-            r = requests.post(url, headers=h, json=b, timeout=90)
-            if r.status_code != 200:
-                print(f"gemini error (search={use_search}):", r.status_code, r.text[:200])
-                continue
-            cands = r.json().get("candidates") or []
-            ps = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
-            out = "".join(p.get("text", "") for p in ps if not p.get("thought")).strip()
-            if out:
-                return out + (source_links(r.json()) if (links and use_search) else "")
-            print(f"gemini empty reply (search={use_search}):", r.text[:200])
-        except Exception as e:
-            print(f"gemini exception (search={use_search}):", e)
-    return None
+    try:
+        r = requests.post(url, headers=h, json=body, timeout=90)
+        if r.status_code != 200 and "tools" in body:
+            body.pop("tools")
+            r = requests.post(url, headers=h, json=body, timeout=90)
+        if r.status_code != 200:
+            return None, []
+        cand = r.json()["candidates"][0]
+        ps = cand["content"]["parts"]
+        txt = "".join(p.get("text", "") for p in ps).strip()
+        links = []
+        chunks = (cand.get("groundingMetadata") or {}).get("groundingChunks") or []
+        for ch in chunks:
+            w = ch.get("web") or {}
+            u = w.get("uri")
+            if u and u not in [x[1] for x in links]:
+                links.append((w.get("title") or "source", u))
+        return (txt or None), links[:3]
+    except Exception:
+        return None, []
+
+def call_gemini(system, history, text, img, temp, search):
+    return gemini_full(system, history, text, img, temp, search)[0]
 
 def call_groq(system, history, text, img, temp):
     if not GROQ_KEY:
@@ -166,75 +151,22 @@ def call_groq(system, history, text, img, temp):
             json={"model": GROQ_MODEL, "messages": msgs, "temperature": temp},
             timeout=90)
         if r.status_code != 200:
-            print("groq error:", r.status_code, r.text[:200])
             return None
         out = r.json()["choices"][0]["message"]["content"]
         out = re.sub(r"<think>.*?</think>", "", out, flags=re.S).strip()
         return out or None
-    except Exception as e:
-        print("groq exception:", e)
+    except Exception:
         return None
 
-def ai(system, history, text, img=None, temp=0, search=True, links=False):
-    return (call_gemini(system, history, text, img, temp, search, links)
+def ai(system, history, text, img=None, temp=0, search=True):
+    return (call_gemini(system, history, text, img, temp, search)
             or call_groq(system, history, text, img, temp))
 
-WANT_LINKS = re.compile(r"\b(links?|sources?|urls?|websites?|articles?)\b", re.I)
-WANT_IMAGE = re.compile(
-    r"\b(send|show|give|draw|generate|make|create)\b.*\b(pic|pics|picture|pictures|image|images|photo|photos|selfie|drawing)\b"
-    r"|\b(image|picture|photo|pic) of\b", re.I)
-
-WANT_YT = re.compile(r"\b(youtube|yt|video|videos|song|songs|music|clip|mv|watch)\b", re.I)
-
-def yt_search(query):
-    try:
-        r = requests.get(
-            "https://www.youtube.com/results?" + urlencode({"search_query": query}),
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                                   "(KHTML, like Gecko) Chrome/120 Safari/537.36",
-                     "Accept-Language": "en-US,en;q=0.9"},
-            cookies={"CONSENT": "YES+1"}, timeout=20)
-        m = re.search(r'"videoId":"([A-Za-z0-9_-]{11})"', r.text)
-        if m:
-            return "https://www.youtube.com/watch?v=" + m.group(1)
-        print("youtube: no video found for", query)
-    except Exception as e:
-        print("youtube exception:", e)
-    return None
-
-def find_youtube(hist, prompt):
-    q = ai("Turn the user's request into one YouTube search query, using the conversation "
-           "for context (e.g. what 'the video' refers to). Reply with ONLY the query.",
-           hist, prompt, None, 0, False)
-    q = (q or "").strip().strip('"').strip()
-    print("youtube query:", repr(q))
-    if not q:
-        return None
-    return yt_search(q) or ("https://www.youtube.com/results?" + urlencode({"search_query": q}))
-
-def gen_image(prompt):
-    body = {"contents": [{"parts": [{"text": "Safe-for-work, wholesome, tasteful image. " + prompt}]}],
-            "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]}}
-    models = []
-    for m in (IMG_MODEL, "gemini-2.5-flash-image", "gemini-2.0-flash-preview-image-generation"):
-        if m and m not in models:
-            models.append(m)
-    for model in models:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        try:
-            r = requests.post(url, headers={"x-goog-api-key": GEMINI_KEY}, json=body, timeout=120)
-            if r.status_code != 200:
-                print(f"image error ({model}):", r.status_code, r.text[:200])
-                continue
-            cands = r.json().get("candidates") or []
-            for p in ((cands[0].get("content") or {}).get("parts") or []) if cands else []:
-                d = p.get("inlineData") or p.get("inline_data")
-                if d and d.get("data"):
-                    return base64.b64decode(d["data"])
-            print(f"image ({model}): no image in reply:", r.text[:200])
-        except Exception as e:
-            print(f"image exception ({model}):", e)
-    return None
+def ai_full(system, history, text, img=None, temp=0, search=True):
+    t, links = gemini_full(system, history, text, img, temp, search)
+    if t:
+        return t, links
+    return call_groq(system, history, text, img, temp), []
 
 async def get_image(event):
     try:
@@ -246,6 +178,27 @@ async def get_image(event):
     except Exception:
         pass
     return None, None
+
+# ---------------- web pictures (Wikipedia) ----------------
+
+def wiki_image(term):
+    try:
+        r = requests.get("https://en.wikipedia.org/w/api.php", params={
+            "action": "query", "generator": "search", "gsrsearch": term, "gsrlimit": 5,
+            "prop": "pageimages", "piprop": "thumbnail", "pithumbsize": 900,
+            "format": "json"}, headers=UA, timeout=20)
+        pages = (r.json().get("query") or {}).get("pages") or {}
+        for p in sorted(pages.values(), key=lambda x: x.get("index", 99)):
+            th = p.get("thumbnail") or {}
+            if th.get("source"):
+                im = requests.get(th["source"], headers=UA, timeout=30)
+                if im.status_code == 200 and len(im.content) < 9000000:
+                    title = p["title"]
+                    page = "https://en.wikipedia.org/wiki/" + quote(title.replace(" ", "_"))
+                    return im.content, title, page
+    except Exception as e:
+        print("wiki error:", e)
+    return None
 
 # ---------------- Exness API (read-only prices) ----------------
 
@@ -693,38 +646,8 @@ async def vincey(event):
         return
     prompt = t or "Look at this image and react to it."
     hist = memory.get(cid, [])
-    if t and not img[0] and WANT_IMAGE.search(t):
-        async with bot_client.action(event.chat_id, "photo"):
-            if re.search(r"\b(yourself|you|your|me and you|us)\b", t, re.I):
-                ip = f"{VINCEY_LOOK}. Request: {t}"
-            else:
-                ip = t
-            data = await asyncio.to_thread(gen_image, ip)
-        if data:
-            f = io.BytesIO(data)
-            f.name = "image.png"
-            caption = "Here you go, love 💕"
-            await event.reply(caption, file=f)
-            memory[cid] = trim(hist + [{"role": "user", "text": t},
-                                       {"role": "model", "text": caption + " [sent an image]"}])
-            touch()
-            return
-        await event.reply("Aw, my camera glitched, babe 📸 try again in a sec? 💕")
-        return
-    wants_links = bool(t and WANT_LINKS.search(t))
-    yt_url = None
-    sysmsg = VINCEY_SYSTEM
     async with bot_client.action(event.chat_id, "typing"):
-        if wants_links and WANT_YT.search(t):
-            yt_url = await asyncio.to_thread(find_youtube, hist, prompt)
-            if yt_url:
-                sysmsg = (VINCEY_SYSTEM + " The YouTube link is attached automatically after your "
-                          "message, so never tell them to search for it and never write a URL yourself. "
-                          "Just say one short sweet line.")
-        answer = await asyncio.to_thread(ai, sysmsg, hist, prompt, img, 0.9, True,
-                                         wants_links and not yt_url)
-    if answer and yt_url:
-        answer += "\n\n▶️ " + yt_url
+        answer, links = await asyncio.to_thread(ai_full, VINCEY_SYSTEM, hist, prompt, img, 0.9)
     if not answer:
         await event.reply("wait a minute")
         return
@@ -732,7 +655,22 @@ async def vincey(event):
     memory[cid] = trim(hist + [{"role": "user", "text": entry},
                                {"role": "model", "text": answer}])
     touch()
-    await event.reply(answer[:4000])
+    reply = answer[:3300]
+    if links:
+        reply += "\n\n🔗 Links:\n" + "\n".join(f"{i}. {ti}\n{u}" for i, (ti, u) in enumerate(links, 1))
+    await event.reply(reply[:4000], parse_mode=None, link_preview=False)
+    if t and not img[0] and WANT_IMG.search(t):
+        term = await asyncio.to_thread(
+            ai, "Reply with ONLY the 1 to 4 word subject to find a picture of. No other words.",
+            [], t, None, 0, False)
+        found = await asyncio.to_thread(wiki_image, (term or t).strip()[:80])
+        if found:
+            data, title, page = found
+            f = io.BytesIO(data)
+            f.name = "photo.jpg"
+            await bot_client.send_file(event.chat_id, f, caption=f"📷 {title}\n{page}", parse_mode=None)
+        else:
+            await event.reply("I couldn't find a picture for that one, love. 💕")
 
 async def main():
     await client.start()
