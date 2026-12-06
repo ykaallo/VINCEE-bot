@@ -3,6 +3,10 @@ from datetime import datetime, timedelta
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 from http.server import BaseHTTPRequestHandler, HTTPServer
+
+loop = asyncio.new_event_loop()
+asyncio.set_event_loop(loop)
+
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from cryptography.hazmat.primitives import serialization
@@ -16,7 +20,7 @@ GEMINI_KEY = os.environ["GEMINI_API_KEY"]
 GROQ_KEY = os.environ.get("GROQ_API_KEY", "")
 MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.6-27b")
-SYSTEM = os.environ.get("SYSTEM_PROMPT", "Answer briefly. If unsure, say: wait a minute")
+SYSTEM = os.environ.get("SYSTEM_PROMPT", "Answer briefly. If unsure, give your best guess.")
 TZ = ZoneInfo(os.environ.get("TIMEZONE", "Africa/Addis_Ababa"))
 EXN_KEY = os.environ.get("EXN_API_KEY", "").strip()
 EXN_PRIV = os.environ.get("EXN_PRIVATE_KEY", "").strip()
@@ -316,24 +320,17 @@ def exness_answer(question):
     pip = plan.get("pip_size")
     metric = plan.get("metric", "low")
     if metric == "low":
-        res = f"Lowest price: {fmt(lo)}"
-    elif metric == "high":
-        res = f"Highest price: {fmt(hi)}"
-    elif metric == "open":
-        res = f"Open: {fmt(o)}"
-    elif metric == "close":
-        res = f"Close: {fmt(cl)}"
-    elif metric == "range":
-        res = f"Range: {fmt(hi - lo)} (high {fmt(hi)}, low {fmt(lo)})"
-        if pip:
-            res += f" = {round((hi - lo) / pip)} pips"
-    else:
-        diff = o - cl
-        res = (f"{'Drop' if diff > 0 else 'Rise'}: {fmt(abs(diff))} "
-               f"(open {fmt(o)}, close {fmt(cl)})")
-        if pip:
-            res += f" = {round(abs(diff) / pip)} pips"
-    return f"{res} | {inst} {d1} to {d2} (Exness bid, daily)"
+        return fmt(lo)
+    if metric == "high":
+        return fmt(hi)
+    if metric == "open":
+        return fmt(o)
+    if metric == "close":
+        return fmt(cl)
+    if metric == "range":
+        return str(round((hi - lo) / pip)) if pip else fmt(hi - lo)
+    diff = abs(o - cl)
+    return str(round(diff / pip)) if pip else fmt(diff)
 
 def answer_question(text):
     try:
@@ -624,4 +621,4 @@ async def main():
     asyncio.create_task(memory_saver())
     await client.run_until_disconnected()
 
-client.loop.run_until_complete(main())
+loop.run_until_complete(main())
