@@ -21,6 +21,11 @@ GROQ_KEY = os.environ.get("GROQ_API_KEY", "")
 MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.6-27b")
 IMG_MODEL = os.environ.get("GEMINI_IMAGE_MODEL", "gemini-2.5-flash-image")
+VINCEY_LOOK = os.environ.get(
+    "VINCEY_LOOK",
+    "Vincey, a sweet, friendly young woman with long dark wavy hair, warm brown eyes and a "
+    "gentle smile, wearing a cozy casual outfit (fully clothed), soft natural lighting, "
+    "realistic digital illustration")
 SYSTEM = os.environ.get(
     "SYSTEM_PROMPT",
     "Answer the question directly in 1-3 short sentences. This includes theory and definition "
@@ -202,25 +207,33 @@ def find_youtube(hist, prompt):
            "for context (e.g. what 'the video' refers to). Reply with ONLY the query.",
            hist, prompt, None, 0, False)
     q = (q or "").strip().strip('"').strip()
-    return yt_search(q) if q else None
+    print("youtube query:", repr(q))
+    if not q:
+        return None
+    return yt_search(q) or ("https://www.youtube.com/results?" + urlencode({"search_query": q}))
 
 def gen_image(prompt):
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{IMG_MODEL}:generateContent"
-    body = {"contents": [{"parts": [{"text": "Safe-for-work, wholesome image. " + prompt}]}],
+    body = {"contents": [{"parts": [{"text": "Safe-for-work, wholesome, tasteful image. " + prompt}]}],
             "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]}}
-    try:
-        r = requests.post(url, headers={"x-goog-api-key": GEMINI_KEY}, json=body, timeout=120)
-        if r.status_code != 200:
-            print("image error:", r.status_code, r.text[:200])
-            return None
-        cands = r.json().get("candidates") or []
-        for p in ((cands[0].get("content") or {}).get("parts") or []) if cands else []:
-            d = p.get("inlineData") or p.get("inline_data")
-            if d and d.get("data"):
-                return base64.b64decode(d["data"])
-        print("image: no image in reply")
-    except Exception as e:
-        print("image exception:", e)
+    models = []
+    for m in (IMG_MODEL, "gemini-2.5-flash-image", "gemini-2.0-flash-preview-image-generation"):
+        if m and m not in models:
+            models.append(m)
+    for model in models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        try:
+            r = requests.post(url, headers={"x-goog-api-key": GEMINI_KEY}, json=body, timeout=120)
+            if r.status_code != 200:
+                print(f"image error ({model}):", r.status_code, r.text[:200])
+                continue
+            cands = r.json().get("candidates") or []
+            for p in ((cands[0].get("content") or {}).get("parts") or []) if cands else []:
+                d = p.get("inlineData") or p.get("inline_data")
+                if d and d.get("data"):
+                    return base64.b64decode(d["data"])
+            print(f"image ({model}): no image in reply:", r.text[:200])
+        except Exception as e:
+            print(f"image exception ({model}):", e)
     return None
 
 async def get_image(event):
@@ -538,7 +551,7 @@ def trim(hist):
 # ---------------- control commands (Saved Messages) ----------------
 
 def status_text():
-    if state["routes"]
+    if state["routes"]:
         routes = "\n".join(f"{i}. {r['watch']} -> {r['target']}" for i, r in enumerate(state["routes"], 1))
     else:
         routes = "none"
@@ -682,7 +695,11 @@ async def vincey(event):
     hist = memory.get(cid, [])
     if t and not img[0] and WANT_IMAGE.search(t):
         async with bot_client.action(event.chat_id, "photo"):
-            data = await asyncio.to_thread(gen_image, t)
+            if re.search(r"\b(yourself|you|your|me and you|us)\b", t, re.I):
+                ip = f"{VINCEY_LOOK}. Request: {t}"
+            else:
+                ip = t
+            data = await asyncio.to_thread(gen_image, ip)
         if data:
             f = io.BytesIO(data)
             f.name = "image.png"
@@ -692,6 +709,8 @@ async def vincey(event):
                                        {"role": "model", "text": caption + " [sent an image]"}])
             touch()
             return
+        await event.reply("Aw, my camera glitched, babe 📸 try again in a sec? 💕")
+        return
     wants_links = bool(t and WANT_LINKS.search(t))
     yt_url = None
     sysmsg = VINCEY_SYSTEM
@@ -724,4 +743,3 @@ async def main():
     await client.run_until_disconnected()
 
 loop.run_until_complete(main())
-        
