@@ -179,6 +179,31 @@ WANT_IMAGE = re.compile(
     r"\b(send|show|give|draw|generate|make|create)\b.*\b(pic|pics|picture|pictures|image|images|photo|photos|selfie|drawing)\b"
     r"|\b(image|picture|photo|pic) of\b", re.I)
 
+WANT_YT = re.compile(r"\b(youtube|yt|video|videos|song|songs|music|clip|mv|watch)\b", re.I)
+
+def yt_search(query):
+    try:
+        r = requests.get(
+            "https://www.youtube.com/results?" + urlencode({"search_query": query}),
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                                   "(KHTML, like Gecko) Chrome/120 Safari/537.36",
+                     "Accept-Language": "en-US,en;q=0.9"},
+            cookies={"CONSENT": "YES+1"}, timeout=20)
+        m = re.search(r'"videoId":"([A-Za-z0-9_-]{11})"', r.text)
+        if m:
+            return "https://www.youtube.com/watch?v=" + m.group(1)
+        print("youtube: no video found for", query)
+    except Exception as e:
+        print("youtube exception:", e)
+    return None
+
+def find_youtube(hist, prompt):
+    q = ai("Turn the user's request into one YouTube search query, using the conversation "
+           "for context (e.g. what 'the video' refers to). Reply with ONLY the query.",
+           hist, prompt, None, 0, False)
+    q = (q or "").strip().strip('"').strip()
+    return yt_search(q) if q else None
+
 def gen_image(prompt):
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{IMG_MODEL}:generateContent"
     body = {"contents": [{"parts": [{"text": "Safe-for-work, wholesome image. " + prompt}]}],
@@ -513,7 +538,7 @@ def trim(hist):
 # ---------------- control commands (Saved Messages) ----------------
 
 def status_text():
-    if state["routes"]:
+    if state["routes"]
         routes = "\n".join(f"{i}. {r['watch']} -> {r['target']}" for i, r in enumerate(state["routes"], 1))
     else:
         routes = "none"
@@ -668,8 +693,19 @@ async def vincey(event):
             touch()
             return
     wants_links = bool(t and WANT_LINKS.search(t))
+    yt_url = None
+    sysmsg = VINCEY_SYSTEM
     async with bot_client.action(event.chat_id, "typing"):
-        answer = await asyncio.to_thread(ai, VINCEY_SYSTEM, hist, prompt, img, 0.9, True, wants_links)
+        if wants_links and WANT_YT.search(t):
+            yt_url = await asyncio.to_thread(find_youtube, hist, prompt)
+            if yt_url:
+                sysmsg = (VINCEY_SYSTEM + " The YouTube link is attached automatically after your "
+                          "message, so never tell them to search for it and never write a URL yourself. "
+                          "Just say one short sweet line.")
+        answer = await asyncio.to_thread(ai, sysmsg, hist, prompt, img, 0.9, True,
+                                         wants_links and not yt_url)
+    if answer and yt_url:
+        answer += "\n\n▶️ " + yt_url
     if not answer:
         await event.reply("wait a minute")
         return
@@ -688,3 +724,4 @@ async def main():
     await client.run_until_disconnected()
 
 loop.run_until_complete(main())
+        
