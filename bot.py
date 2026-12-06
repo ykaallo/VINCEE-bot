@@ -20,7 +20,12 @@ GEMINI_KEY = os.environ["GEMINI_API_KEY"]
 GROQ_KEY = os.environ.get("GROQ_API_KEY", "")
 MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.6-27b")
-SYSTEM = os.environ.get("SYSTEM_PROMPT", "Answer briefly. If unsure, give your best guess.")
+IMG_MODEL = os.environ.get("GEMINI_IMAGE_MODEL", "gemini-2.5-flash-image")
+SYSTEM = os.environ.get(
+    "SYSTEM_PROMPT",
+    "Answer the question directly in 1-3 short sentences. This includes theory and definition "
+    "questions about trading and forex. Never refuse or ask for clarification. "
+    "If unsure, give your best guess.")
 TZ = ZoneInfo(os.environ.get("TIMEZONE", "Africa/Addis_Ababa"))
 EXN_KEY = os.environ.get("EXN_API_KEY", "").strip()
 EXN_PRIV = os.environ.get("EXN_PRIVATE_KEY", "").strip()
@@ -87,7 +92,23 @@ def is_active():
 
 # ---------------- AI (Gemini first, Groq as backup) ----------------
 
-def call_gemini(system, history, text, img, temp, search):
+def source_links(data, limit=3):
+    try:
+        chunks = data["candidates"][0]["groundingMetadata"]["groundingChunks"]
+    except Exception:
+        return ""
+    seen, lines = set(), []
+    for c in chunks:
+        w = c.get("web") or {}
+        u = w.get("uri")
+        if u and u not in seen:
+            seen.add(u)
+            lines.append(f"🔗 {w.get('title') or 'Link'}: {u}")
+        if len(lines) >= limit:
+            break
+    return ("\n\n" + "\n".join(lines)) if lines else ""
+
+def call_gemini(system, history, text, img, temp, search, links=False):
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
     contents = [{"role": h["role"], "parts": [{"text": h["text"]}]} for h in history]
     parts = [{"text": text}]
@@ -99,20 +120,26 @@ def call_gemini(system, history, text, img, temp, search):
         "contents": contents,
         "generationConfig": {"temperature": temp},
     }
-    if search:
-        body["tools"] = [{"google_search": {}}]
     h = {"x-goog-api-key": GEMINI_KEY}
-    try:
-        r = requests.post(url, headers=h, json=body, timeout=90)
-        if r.status_code != 200 and "tools" in body:
-            body.pop("tools")
-            r = requests.post(url, headers=h, json=body, timeout=90)
-        if r.status_code != 200:
-            return None
-        ps = r.json()["candidates"][0]["content"]["parts"]
-        return "".join(p.get("text", "") for p in ps).strip() or None
-    except Exception:
-        return None
+    # try with Google Search first, then again without it
+    for use_search in ([True, False] if search else [False]):
+        b = dict(body)
+        if use_search:
+            b["tools"] = [{"google_search": {}}]
+        try:
+            r = requests.post(url, headers=h, json=b, timeout=90)
+            if r.status_code != 200:
+                print(f"gemini error (search={use_search}):", r.status_code, r.text[:200])
+                continue
+            cands = r.json().get("candidates") or []
+            ps = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
+            out = "".join(p.get("text", "") for p in ps if not p.get("thought")).strip()
+            if out:
+                return out + (source_links(r.json()) if (links and use_search) else "")
+            print(f"gemini empty reply (search={use_search}):", r.text[:200])
+        except Exception as e:
+            print(f"gemini exception (search={use_search}):", e)
+    return None
 
 def call_groq(system, history, text, img, temp):
     if not GROQ_KEY:
@@ -134,16 +161,42 @@ def call_groq(system, history, text, img, temp):
             json={"model": GROQ_MODEL, "messages": msgs, "temperature": temp},
             timeout=90)
         if r.status_code != 200:
+            print("groq error:", r.status_code, r.text[:200])
             return None
         out = r.json()["choices"][0]["message"]["content"]
         out = re.sub(r"<think>.*?</think>", "", out, flags=re.S).strip()
         return out or None
-    except Exception:
+    except Exception as e:
+        print("groq exception:", e)
         return None
 
-def ai(system, history, text, img=None, temp=0, search=True):
-    return (call_gemini(system, history, text, img, temp, search)
+def ai(system, history, text, img=None, temp=0, search=True, links=False):
+    return (call_gemini(system, history, text, img, temp, search, links)
             or call_groq(system, history, text, img, temp))
+
+WANT_LINKS = re.compile(r"\b(links?|sources?|urls?|websites?|articles?)\b", re.I)
+WANT_IMAGE = re.compile(
+    r"\b(send|show|give|draw|generate|make|create)\b.*\b(pic|pics|picture|pictures|image|images|photo|photos|selfie|drawing)\b"
+    r"|\b(image|picture|photo|pic) of\b", re.I)
+
+def gen_image(prompt):
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{IMG_MODEL}:generateContent"
+    body = {"contents": [{"parts": [{"text": "Safe-for-work, wholesome image. " + prompt}]}],
+            "generationConfig": {"responseModalities": ["TEXT", "IMAGE"]}}
+    try:
+        r = requests.post(url, headers={"x-goog-api-key": GEMINI_KEY}, json=body, timeout=120)
+        if r.status_code != 200:
+            print("image error:", r.status_code, r.text[:200])
+            return None
+        cands = r.json().get("candidates") or []
+        for p in ((cands[0].get("content") or {}).get("parts") or []) if cands else []:
+            d = p.get("inlineData") or p.get("inline_data")
+            if d and d.get("data"):
+                return base64.b64decode(d["data"])
+        print("image: no image in reply")
+    except Exception as e:
+        print("image exception:", e)
+    return None
 
 async def get_image(event):
     try:
@@ -602,8 +655,21 @@ async def vincey(event):
         return
     prompt = t or "Look at this image and react to it."
     hist = memory.get(cid, [])
+    if t and not img[0] and WANT_IMAGE.search(t):
+        async with bot_client.action(event.chat_id, "photo"):
+            data = await asyncio.to_thread(gen_image, t)
+        if data:
+            f = io.BytesIO(data)
+            f.name = "image.png"
+            caption = "Here you go, love 💕"
+            await event.reply(caption, file=f)
+            memory[cid] = trim(hist + [{"role": "user", "text": t},
+                                       {"role": "model", "text": caption + " [sent an image]"}])
+            touch()
+            return
+    wants_links = bool(t and WANT_LINKS.search(t))
     async with bot_client.action(event.chat_id, "typing"):
-        answer = await asyncio.to_thread(ai, VINCEY_SYSTEM, hist, prompt, img, 0.9)
+        answer = await asyncio.to_thread(ai, VINCEY_SYSTEM, hist, prompt, img, 0.9, True, wants_links)
     if not answer:
         await event.reply("wait a minute")
         return
