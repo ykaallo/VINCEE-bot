@@ -540,4 +540,88 @@ async def commands(event):
         msg = f"Error: {e}"
     await client.send_message("me", msg[:4000])
 
-# ---------------- userbot: watches channels and groups --
+# ---------------- userbot: watches channels and groups ----------------
+
+@client.on(events.NewMessage(incoming=True))
+async def handler(event):
+    if not is_active():
+        return
+    if not (event.is_channel or event.is_group):
+        return
+    if not state["routes"]:
+        return
+    chat = await event.get_chat()
+    name = ((getattr(chat, "title", "") or "") + " " + (getattr(chat, "username", "") or "")).lower()
+    targets = []
+    for r in state["routes"]:
+        if r["watch"] in name and r["target"] not in targets:
+            targets.append(r["target"])
+    if not targets:
+        return
+    text = event.raw_text or ""
+    img = await get_image(event)
+    if img[0]:
+        q = await asyncio.to_thread(
+            ai, "You read images accurately.", [],
+            "Read this image. If it contains a question, reply with ONLY that question. "
+            "Otherwise reply exactly: NO_QUESTION", img, 0, False)
+        if not q or "NO_QUESTION" in q:
+            if "?" in text:
+                q = text
+            else:
+                return
+    else:
+        if "?" not in text:
+            return
+        q = text
+    answer = await asyncio.to_thread(answer_question, q)
+    if not answer:
+        return
+    for g in targets:
+        try:
+            await client.send_message(g, answer[:4000])
+        except Exception:
+            pass
+
+# ---------------- VINCEY: the girlfriend bot ----------------
+
+@bot_client.on(events.NewMessage(incoming=True))
+async def vincey(event):
+    if not event.is_private:
+        return
+    cid = str(event.chat_id)
+    t = (event.raw_text or "").strip()
+    low = t.lower()
+    if low.startswith("/start"):
+        await event.reply("Hi love, it's Vincey. What's on your mind? 💕")
+        return
+    if low.startswith("/reset"):
+        memory.pop(cid, None)
+        touch()
+        await event.reply("Okay, fresh start, love. 💫")
+        return
+    img = await get_image(event)
+    if not t and not img[0]:
+        return
+    prompt = t or "Look at this image and react to it."
+    hist = memory.get(cid, [])
+    async with bot_client.action(event.chat_id, "typing"):
+        answer = await asyncio.to_thread(ai, VINCEY_SYSTEM, hist, prompt, img, 0.9)
+    if not answer:
+        await event.reply("wait a minute")
+        return
+    entry = prompt + (" [sent an image]" if img[0] else "")
+    memory[cid] = trim(hist + [{"role": "user", "text": entry},
+                               {"role": "model", "text": answer}])
+    touch()
+    await event.reply(answer[:4000])
+
+async def main():
+    await client.start()
+    await bot_client.start(bot_token=BOT_TOKEN)
+    await load()
+    await load_memory()
+    asyncio.create_task(memory_saver())
+    await client.run_until_disconnected()
+
+client.loop.run_until_complete(main())
