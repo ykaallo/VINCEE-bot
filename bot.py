@@ -1,4 +1,4 @@
-import os, io, re, json, time, base64, hashlib, random, asyncio, threading, requests
+import os, io, re, json, time, base64, hashlib, asyncio, threading, requests
 from datetime import datetime, timedelta
 from urllib.parse import urlencode, quote
 from zoneinfo import ZoneInfo
@@ -376,12 +376,10 @@ def quick_plan(text, names):
         elif cand.replace(" ", "") in ALIASES:
             cand = ALIASES[cand.replace(" ", "")]
 
-        # 1. Exact match
         if cand in names:
             inst = cand
             break
 
-        # 2. Suffix match (e.g., EURUSD matches EURUSDm)
         for n in names:
             if n.upper().startswith(cand):
                 inst = n
@@ -409,7 +407,6 @@ def quick_plan(text, names):
     else:
         return None
 
-    # 3. Automatic Pip Sizing
     pip = PIP_SIZES.get(inst)
     if not pip and inst.endswith("JPY"):
         pip = 0.01
@@ -742,7 +739,6 @@ def make_userbot(cl, label):
         text = event.raw_text or ""
         img = await get_image(event)
 
-        # Extract the question from the image
         if img[0]:
             extract_prompt = (
                 "Extract any trading, price, or math question from this image. "
@@ -759,15 +755,15 @@ def make_userbot(cl, label):
         if "?" not in text:
             return
 
-                answer = await asyncio.to_thread(answer_question, text)
+        answer = await asyncio.to_thread(answer_question, text)
         if not answer:
             return
 
         for g in targets:
             try:
                 await cl.send_message(g, answer[:4000])
-            except Exception:
-                pass
+            except Exception as e:
+                print("send error:", e)
 
 make_userbot(client, "1")
 if client2:
@@ -823,14 +819,22 @@ async def vincey(event):
 
 async def main():
     await client.start()
+    ok2 = False
     if client2:
-        await client2.start()
+        try:
+            await client2.start()
+            ok2 = True
+        except Exception as e:
+            print("account 2 failed to start:", e)
     await bot_client.start(bot_token=BOT_TOKEN)
     for ld in loaders:
-        await ld()
+        try:
+            await ld()
+        except Exception as e:
+            print("load error:", e)
     await load_memory()
     asyncio.create_task(memory_saver())
-    if client2:
+    if ok2:
         await asyncio.gather(client.run_until_disconnected(),
                              client2.run_until_disconnected())
     else:
