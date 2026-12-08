@@ -763,7 +763,7 @@ def make_userbot(cl, label):
         if not answer:
             return
 
-        await asyncio.sleep(random.randint(5, 15))
+        await asyncio.sleep(random.randint(1, 2))
         for g in targets:
             try:
                 await cl.send_message(g, answer[:4000])
