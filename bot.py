@@ -1,4 +1,4 @@
-import os, io, re, json, time, base64, hashlib, asyncio, threading, requests
+import os, io, re, json, time, base64, hashlib, random, asyncio, threading, requests
 from datetime import datetime, timedelta
 from urllib.parse import urlencode, quote
 from zoneinfo import ZoneInfo
@@ -15,18 +15,14 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 SESSION = os.environ["SESSION_STRING"]
+SESSION_2 = os.environ.get("SESSION_STRING_2", "").strip()
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 BOT_SESSION = os.environ.get("BOT_SESSION_STRING", "")
 GEMINI_KEY = os.environ["GEMINI_API_KEY"]
 GROQ_KEY = os.environ.get("GROQ_API_KEY", "")
-
-# FIXED: Replaced the non-existent "gemini-3.5-flash-lite" with the real "gemini-1.5-flash"
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-1.5-flash")
-GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama3-70b-8192") # Updated to a standard Groq model
-
-# FIXED: Improved the default system prompt to handle math and calculations properly
-SYSTEM = os.environ.get("SYSTEM_PROMPT", "You are a helpful trading assistant. Answer directly. For math questions, provide the exact numerical answer and a brief explanation.")
-
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.6-27b")
+SYSTEM = os.environ.get("SYSTEM_PROMPT", "Answer briefly. If unsure, give your best guess.")
 TZ = ZoneInfo(os.environ.get("TIMEZONE", "Africa/Addis_Ababa"))
 EXN_KEY = os.environ.get("EXN_API_KEY", "").strip()
 EXN_PRIV = os.environ.get("EXN_PRIVATE_KEY", "").strip()
@@ -72,13 +68,9 @@ def norm(s):
             s = s[len(p):]
     return s.lstrip("@").strip("/").strip()
 
-state = {"routes": [], "mode": "auto", "start": 17, "end": 24}
 _env_watch = [norm(x) for x in os.environ.get("ALLOWED_CHATS", "").split(",") if x.strip()]
 _env_target = norm(os.environ.get("TARGET_CHAT", ""))
-if _env_target:
-    state["routes"] = [{"watch": w, "target": _env_target} for w in _env_watch]
 
-cfg_msg = None
 mem_msg = None
 mem_dirty = False
 memory = {}
@@ -86,15 +78,6 @@ memory = {}
 def touch():
     global mem_dirty
     mem_dirty = True
-
-def is_active():
-    m = state["mode"]
-    if m == "on":
-        return True
-    if m == "off":
-        return False
-    now = datetime.now(TZ)
-    return now.weekday() == 6 and state["start"] <= now.hour < state["end"]
 
 # ---------------- AI (Gemini first, Groq as backup) ----------------
 
@@ -116,7 +99,6 @@ def gemini_full(system, history, text, img, temp, search):
     try:
         r = requests.post(url, headers=h, json=body, timeout=30)
         if r.status_code != 200:
-            print("GEMINI ERROR:", r.status_code, r.text[:200])
             return None, []
         cand = r.json()["candidates"][0]
         ps = cand["content"]["parts"]
@@ -129,8 +111,7 @@ def gemini_full(system, history, text, img, temp, search):
             if u and u not in [x[1] for x in links]:
                 links.append((w.get("title") or "source", u))
         return (txt or None), links[:3]
-    except Exception as e:
-        print("GEMINI EXCEPTION:", e)
+    except Exception:
         return None, []
 
 def call_gemini(system, history, text, img, temp, search):
@@ -156,13 +137,11 @@ def call_groq(system, history, text, img, temp):
             json={"model": GROQ_MODEL, "messages": msgs, "temperature": temp},
             timeout=30)
         if r.status_code != 200:
-            print("GROQ ERROR:", r.status_code, r.text[:200])
             return None
         out = r.json()["choices"][0]["message"]["content"]
         out = re.sub(r"<think>.*?</think>", "", out, flags=re.S).strip()
         return out or None
-    except Exception as e:
-        print("GROQ EXCEPTION:", e)
+    except Exception:
         return None
 
 def ai(system, history, text, img=None, temp=0, search=True):
@@ -388,7 +367,7 @@ def quick_plan(text, names):
             break
     if not metric:
         return None
-        
+
     inst = None
     for m in PAIR_RE.finditer(text.upper()):
         cand = m.group(1).upper()
@@ -396,12 +375,12 @@ def quick_plan(text, names):
             cand = ALIASES[cand]
         elif cand.replace(" ", "") in ALIASES:
             cand = ALIASES[cand.replace(" ", "")]
-            
+
         # 1. Exact match
         if cand in names:
             inst = cand
             break
-            
+
         # 2. Suffix match (e.g., EURUSD matches EURUSDm)
         for n in names:
             if n.upper().startswith(cand):
@@ -412,7 +391,7 @@ def quick_plan(text, names):
 
     if not inst:
         return None
-        
+
     now = datetime.now(TZ)
     low = text.lower()
     if "today" in low:
@@ -429,13 +408,14 @@ def quick_plan(text, names):
         d2 = now if now.weekday() < 5 else friday
     else:
         return None
-        
+
+    # 3. Automatic Pip Sizing
     pip = PIP_SIZES.get(inst)
     if not pip and inst.endswith("JPY"):
         pip = 0.01
     elif not pip and len(inst) >= 6 and inst[:6].isalpha():
         pip = 0.0001
-        
+
     return {"price": True, "instrument": inst,
             "from": d1.strftime("%Y-%m-%d"), "to": d2.strftime("%Y-%m-%d"),
             "metric": metric, "pip_size": pip}
@@ -524,9 +504,7 @@ def answer_question(text):
                 return a
         except Exception as e:
             print("exness error:", e)
-    
-    # FIXED: Added search=False so math questions are processed instantly and correctly
-    return ai(SYSTEM, [], text, None, 0, search=False)
+    return ai(SYSTEM, [], text, None, 0)
 
 def exness_test(instr):
     lines = []
@@ -559,54 +537,24 @@ threading.Thread(
     daemon=True).start()
 
 client = TelegramClient(StringSession(SESSION), API_ID, API_HASH)
+client2 = TelegramClient(StringSession(SESSION_2), API_ID, API_HASH) if SESSION_2 else None
 bot_client = TelegramClient(StringSession(BOT_SESSION), API_ID, API_HASH)
 
 # ---------------- saved settings and memory ----------------
 
-async def find_saved(prefix):
+async def find_saved(cl, prefix):
     for kw in ({"search": prefix, "limit": 30}, {"limit": 500}):
         try:
-            async for m in client.iter_messages("me", **kw):
+            async for m in cl.iter_messages("me", **kw):
                 if m.raw_text and m.raw_text.startswith(prefix):
                     return m
         except Exception:
             pass
     return None
 
-async def load():
-    global cfg_msg
-    m = await find_saved("CONFIG:")
-    if not m:
-        return
-    try:
-        data = json.loads(m.raw_text[7:])
-    except Exception:
-        return
-    if "routes" in data:
-        state["routes"] = data["routes"]
-    elif data.get("target"):
-        state["routes"] = [{"watch": norm(a), "target": norm(data["target"])}
-                           for a in data.get("allowed", [])]
-    for k in ("mode", "start", "end"):
-        if k in data:
-            state[k] = data[k]
-    cfg_msg = m
-
-async def save():
-    global cfg_msg
-    txt = "CONFIG:" + json.dumps(state)
-    if cfg_msg:
-        try:
-            await cfg_msg.edit(txt)
-            return
-        except Exception as e:
-            if "not modified" in str(e).lower():
-                return
-    cfg_msg = await client.send_message("me", txt)
-
 async def load_memory():
     global mem_msg
-    m = await find_saved("MEMORY:")
+    m = await find_saved(client, "MEMORY:")
     if m and m.file:
         try:
             data = await m.download_media(bytes)
@@ -644,134 +592,187 @@ def trim(hist):
         hist = hist[1:]
     return hist
 
-# ---------------- control commands (Saved Messages) ----------------
+# ---------------- userbot factory (one per account) ----------------
 
-def status_text():
-    if state["routes"]:
-        routes = "\n".join(f"{i}. {r['watch']} -> {r['target']}" for i, r in enumerate(state["routes"], 1))
-    else:
-        routes = "none"
-    return (f"Routes (watching -> target):\n{routes}\n"
-            f"Mode: {state['mode']} (auto = Sunday {state['start']}:00-{state['end']}:00)\n"
-            f"Answering now: {'YES' if is_active() else 'NO'}")
+loaders = []
 
-@client.on(events.NewMessage(chats="me"))
-async def commands(event):
-    t = (event.raw_text or "").strip()
-    if not t.startswith("/"):
-        return
-    try:
-        parts = t.split(None, 1)
-        c = parts[0].lower()
-        arg = parts[1].strip() if len(parts) > 1 else ""
-        tokens = arg.replace("->", " ").replace(">", " ").replace(",", " ").split()
-        if c == "/add":
-            if len(tokens) != 2:
-                msg = "Use: /add watching, target\nExample: /add algotradelab, algoswingtrade"
-            else:
-                w, g = norm(tokens[0]), norm(tokens[1])
-                if any(r["watch"] == w and r["target"] == g for r in state["routes"]):
-                    msg = "That route already exists.\n\n" + status_text()
-                else:
-                    state["routes"].append({"watch": w, "target": g})
-                    await save()
-                    msg = f"Added: {w} -> {g}\n\n" + status_text()
-        elif c == "/remove":
-            if not tokens:
-                msg = "Use: /remove watching [target]"
-            else:
-                w = norm(tokens[0])
-                g = norm(tokens[1]) if len(tokens) > 1 else None
-                keep, gone = [], []
-                for r in state["routes"]:
-                    if (r["watch"] == w or w in r["watch"]) and (g is None or r["target"] == g):
-                        gone.append(f"{r['watch']} -> {r['target']}")
-                    else:
-                        keep.append(r)
-                state["routes"] = keep
-                await save()
-                msg = (f"Removed: {', '.join(gone)}" if gone else "Not found") + "\n\n" + status_text()
-        elif c == "/clear":
-            state["routes"] = []
-            await save()
-            msg = "Cleared all routes.\n\n" + status_text()
-        elif c == "/run":
-            state["mode"] = "on"
-            await save()
-            msg = "Bot is RUNNING (answers any time).\n\n" + status_text()
-        elif c == "/close":
-            state["mode"] = "off"
-            await save()
-            msg = "Bot is CLOSED (no answers).\n\n" + status_text()
-        elif c == "/auto":
-            state["mode"] = "auto"
-            await save()
-            msg = "Auto mode on.\n\n" + status_text()
-        elif c == "/hours":
-            a, b = int(tokens[0]), int(tokens[1])
-            assert 0 <= a < b <= 24
-            state["start"], state["end"] = a, b
-            await save()
-            msg = f"Sunday window: {a}:00-{b}:00\n\n" + status_text()
-        elif c == "/exness":
-            msg = await asyncio.to_thread(exness_test, (tokens[0] if tokens else "USTEC").upper())
-        elif c == "/list":
-            msg = status_text()
+def make_userbot(cl, label):
+    st = {"routes": [], "mode": "auto", "start": 17, "end": 24}
+    if label == "1" and _env_target:
+        st["routes"] = [{"watch": w, "target": _env_target} for w in _env_watch]
+    holder = {"cfg": None}
+
+    def is_active():
+        m = st["mode"]
+        if m == "on":
+            return True
+        if m == "off":
+            return False
+        now = datetime.now(TZ)
+        return now.weekday() == 6 and st["start"] <= now.hour < st["end"]
+
+    def status_text():
+        if st["routes"]:
+            routes = "\n".join(f"{i}. {r['watch']} -> {r['target']}"
+                               for i, r in enumerate(st["routes"], 1))
         else:
-            msg = ("Commands: /add watching, target | /remove watching | /clear | "
-                   "/run | /close | /auto | /hours 17 24 | /exness USTEC | /list")
-    except Exception as e:
-        msg = f"Error: {e}"
-    await client.send_message("me", msg[:4000])
+            routes = "none"
+        return (f"Account {label}\n"
+                f"Routes (watching -> target):\n{routes}\n"
+                f"Mode: {st['mode']} (auto = Sunday {st['start']}:00-{st['end']}:00)\n"
+                f"Answering now: {'YES' if is_active() else 'NO'}")
 
-# ---------------- userbot: watches channels and groups ----------------
+    async def load():
+        m = await find_saved(cl, "CONFIG:")
+        if not m:
+            return
+        try:
+            data = json.loads(m.raw_text[7:])
+        except Exception:
+            return
+        if "routes" in data:
+            st["routes"] = data["routes"]
+        elif data.get("target"):
+            st["routes"] = [{"watch": norm(a), "target": norm(data["target"])}
+                            for a in data.get("allowed", [])]
+        for k in ("mode", "start", "end"):
+            if k in data:
+                st[k] = data[k]
+        holder["cfg"] = m
 
-@client.on(events.NewMessage(incoming=True))
-async def handler(event):
-    if not is_active():
-        return
-    if not (event.is_channel or event.is_group):
-        return
-    if not state["routes"]:
-        return
-    chat = await event.get_chat()
-    name = ((getattr(chat, "title", "") or "") + " " + (getattr(chat, "username", "") or "")).lower()
-    targets = []
-    for r in state["routes"]:
-        if r["watch"] in name and r["target"] not in targets:
-            targets.append(r["target"])
-    if not targets:
-        return
-        
-    text = event.raw_text or ""
-    img = await get_image(event)
-    
-    # Extract the question from the image
-    if img[0]:
-        extract_prompt = (
-            "Extract any trading, price, or math question from this image. "
-            "Output ONLY the exact question text. If there is no question, output exactly: NO_QUESTION."
-        )
-        extracted = await asyncio.to_thread(
-            ai, "You extract text from images.", [], extract_prompt, img, 0, False)
-        
-        if extracted and "NO_QUESTION" not in extracted:
-            text = (text + "\n" + extracted).strip()
-        elif not text:
+    async def save():
+        txt = "CONFIG:" + json.dumps(st)
+        if holder["cfg"]:
+            try:
+                await holder["cfg"].edit(txt)
+                return
+            except Exception as e:
+                if "not modified" in str(e).lower():
+                    return
+        holder["cfg"] = await cl.send_message("me", txt)
+
+    loaders.append(load)
+
+    @cl.on(events.NewMessage(chats="me"))
+    async def commands(event):
+        t = (event.raw_text or "").strip()
+        if not t.startswith("/"):
+            return
+        try:
+            parts = t.split(None, 1)
+            c = parts[0].lower()
+            arg = parts[1].strip() if len(parts) > 1 else ""
+            tokens = arg.replace("->", " ").replace(">", " ").replace(",", " ").split()
+            if c == "/add":
+                if len(tokens) != 2:
+                    msg = "Use: /add watching, target\nExample: /add algotradelab, algoswingtrade"
+                else:
+                    w, g = norm(tokens[0]), norm(tokens[1])
+                    if any(r["watch"] == w and r["target"] == g for r in st["routes"]):
+                        msg = "That route already exists.\n\n" + status_text()
+                    else:
+                        st["routes"].append({"watch": w, "target": g})
+                        await save()
+                        msg = f"Added: {w} -> {g}\n\n" + status_text()
+            elif c == "/remove":
+                if not tokens:
+                    msg = "Use: /remove watching [target]"
+                else:
+                    w = norm(tokens[0])
+                    g = norm(tokens[1]) if len(tokens) > 1 else None
+                    keep, gone = [], []
+                    for r in st["routes"]:
+                        if (r["watch"] == w or w in r["watch"]) and (g is None or r["target"] == g):
+                            gone.append(f"{r['watch']} -> {r['target']}")
+                        else:
+                            keep.append(r)
+                    st["routes"] = keep
+                    await save()
+                    msg = (f"Removed: {', '.join(gone)}" if gone else "Not found") + "\n\n" + status_text()
+            elif c == "/clear":
+                st["routes"] = []
+                await save()
+                msg = "Cleared all routes.\n\n" + status_text()
+            elif c == "/run":
+                st["mode"] = "on"
+                await save()
+                msg = "Bot is RUNNING (answers any time).\n\n" + status_text()
+            elif c == "/close":
+                st["mode"] = "off"
+                await save()
+                msg = "Bot is CLOSED (no answers).\n\n" + status_text()
+            elif c == "/auto":
+                st["mode"] = "auto"
+                await save()
+                msg = "Auto mode on.\n\n" + status_text()
+            elif c == "/hours":
+                a, b = int(tokens[0]), int(tokens[1])
+                assert 0 <= a < b <= 24
+                st["start"], st["end"] = a, b
+                await save()
+                msg = f"Sunday window: {a}:00-{b}:00\n\n" + status_text()
+            elif c == "/exness":
+                msg = await asyncio.to_thread(exness_test, (tokens[0] if tokens else "USTEC").upper())
+            elif c == "/list":
+                msg = status_text()
+            else:
+                msg = ("Commands: /add watching, target | /remove watching | /clear | "
+                       "/run | /close | /auto | /hours 17 24 | /exness USTEC | /list")
+        except Exception as e:
+            msg = f"Error: {e}"
+        await cl.send_message("me", msg[:4000])
+
+    @cl.on(events.NewMessage(incoming=True))
+    async def handler(event):
+        if not is_active():
+            return
+        if not (event.is_channel or event.is_group):
+            return
+        if not st["routes"]:
+            return
+        chat = await event.get_chat()
+        name = ((getattr(chat, "title", "") or "") + " " + (getattr(chat, "username", "") or "")).lower()
+        targets = []
+        for r in st["routes"]:
+            if r["watch"] in name and r["target"] not in targets:
+                targets.append(r["target"])
+        if not targets:
             return
 
-    if "?" not in text:
-        return
-        
-    answer = await asyncio.to_thread(answer_question, text)
-    if not answer:
-        return
-        
-    for g in targets:
-        try:
-            await client.send_message(g, answer[:4000])
-        except Exception:
-            pass
+        text = event.raw_text or ""
+        img = await get_image(event)
+
+        # Extract the question from the image
+        if img[0]:
+            extract_prompt = (
+                "Extract any trading, price, or math question from this image. "
+                "Output ONLY the exact question text. If there is no question, output exactly: NO_QUESTION."
+            )
+            extracted = await asyncio.to_thread(
+                ai, "You extract text from images.", [], extract_prompt, img, 0, False)
+
+            if extracted and "NO_QUESTION" not in extracted:
+                text = (text + "\n" + extracted).strip()
+            elif not text:
+                return
+
+        if "?" not in text:
+            return
+
+        answer = await asyncio.to_thread(answer_question, text)
+        if not answer:
+            return
+
+        await asyncio.sleep(random.randint(5, 15))
+        for g in targets:
+            try:
+                await cl.send_message(g, answer[:4000])
+            except Exception:
+                pass
+
+make_userbot(client, "1")
+if client2:
+    make_userbot(client2, "2")
 
 # ---------------- VINCEY: the girlfriend bot ----------------
 
@@ -823,10 +824,17 @@ async def vincey(event):
 
 async def main():
     await client.start()
+    if client2:
+        await client2.start()
     await bot_client.start(bot_token=BOT_TOKEN)
-    await load()
+    for ld in loaders:
+        await ld()
     await load_memory()
     asyncio.create_task(memory_saver())
-    await client.run_until_disconnected()
+    if client2:
+        await asyncio.gather(client.run_until_disconnected(),
+                             client2.run_until_disconnected())
+    else:
+        await client.run_until_disconnected()
 
 loop.run_until_complete(main())
