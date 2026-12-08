@@ -16,6 +16,7 @@ API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 SESSION = os.environ["SESSION_STRING"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
+BOT_SESSION = os.environ.get("BOT_SESSION_STRING", "")
 GEMINI_KEY = os.environ["GEMINI_API_KEY"]
 GROQ_KEY = os.environ.get("GROQ_API_KEY", "")
 MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
@@ -108,10 +109,7 @@ def gemini_full(system, history, text, img, temp, search):
         body["tools"] = [{"google_search": {}}]
     h = {"x-goog-api-key": GEMINI_KEY}
     try:
-        r = requests.post(url, headers=h, json=body, timeout=90)
-        if r.status_code != 200 and "tools" in body:
-            body.pop("tools")
-            r = requests.post(url, headers=h, json=body, timeout=90)
+        r = requests.post(url, headers=h, json=body, timeout=30)
         if r.status_code != 200:
             return None, []
         cand = r.json()["candidates"][0]
@@ -149,7 +147,7 @@ def call_groq(system, history, text, img, temp):
             "https://api.groq.com/openai/v1/chat/completions",
             headers={"Authorization": "Bearer " + GROQ_KEY},
             json={"model": GROQ_MODEL, "messages": msgs, "temperature": temp},
-            timeout=90)
+            timeout=30)
         if r.status_code != 200:
             return None
         out = r.json()["choices"][0]["message"]["content"]
@@ -252,14 +250,16 @@ def find_host(o):
     return None
 
 _gateway = None
+_gateway_at = 0
 def get_gateway():
-    global _gateway
-    if _gateway:
+    global _gateway, _gateway_at
+    if _gateway and time.time() - _gateway_at < 3600:
         return _gateway
     try:
         r = exn_get(EXN_HOST, f"/v1/trading/access-point?account_id={EXN_ACC}")
         if r.status_code == 200:
             _gateway = find_host(r.json())
+            _gateway_at = time.time()
     except Exception as e:
         print("gateway error:", e)
     return _gateway or EXN_HOST
@@ -278,14 +278,16 @@ def names_from(o, out=None):
     return out
 
 _instr = None
+_instr_at = 0
 def get_instruments():
-    global _instr
-    if _instr:
+    global _instr, _instr_at
+    if _instr and time.time() - _instr_at < 3600:
         return _instr
     r = exn_get(get_gateway(), f"/v1/configuration/accounts/{EXN_ACC}/instruments")
     if r.status_code != 200:
         raise RuntimeError(f"instruments {r.status_code}: {r.text[:200]}")
     _instr = sorted(set(n for n in names_from(r.json()) if 0 < len(n) < 20))
+    _instr_at = time.time()
     return _instr
 
 def get_candles(instrument, d_from, d_to_excl):
@@ -296,6 +298,15 @@ def get_candles(instrument, d_from, d_to_excl):
     if r.status_code != 200:
         raise RuntimeError(f"candles {r.status_code}: {r.text[:200]}")
     return r.json()
+
+def _ts(v):
+    if isinstance(v, (int, float)):
+        return float(v)
+    s = str(v).replace("Z", "+00:00")
+    try:
+        return datetime.fromisoformat(s).timestamp()
+    except ValueError:
+        return 0.0
 
 def parse_candles(data):
     arr = None
@@ -330,10 +341,67 @@ def parse_candles(data):
         t = c.get("time") or c.get("timestamp") or c.get("t") or ""
         if None not in (h, l, o, cl):
             out.append((t, o, h, l, cl))
-    return sorted(out, key=lambda x: str(x[0]))
+    return sorted(out, key=lambda x: _ts(x[0]))
 
 def fmt(x):
     return f"{x:.5f}".rstrip("0").rstrip(".")
+
+VALID_METRICS = {"low", "high", "open", "close", "range", "move"}
+
+METRIC_WORDS = [
+    (re.compile(r"\b(low|lowest|bottom)\b", re.I), "low"),
+    (re.compile(r"\b(high|highest|top)\b", re.I), "high"),
+    (re.compile(r"\b(open|opened|opening)\b", re.I), "open"),
+    (re.compile(r"\b(close|closed|closing)\b", re.I), "close"),
+    (re.compile(r"\b(range|span)\b", re.I), "range"),
+    (re.compile(r"\b(move|moved|movement|change|changed|pip|pips)\b", re.I), "move"),
+]
+
+PIP_SIZES = {"XAUUSD": 0.1, "XAGUSD": 0.001}
+PAIR_RE = re.compile(r"\b([A-Z]{3,5}USD|[A-Z]{6}|US30|USTEC|NAS100|SPX500|XAUUSD|XAGUSD|BTCUSD|ETHUSD)\b")
+
+def quick_plan(text, names):
+    if "?" not in text:
+        return None
+    metric = None
+    for rx, name in METRIC_WORDS:
+        if rx.search(text):
+            metric = name
+            break
+    if not metric:
+        return None
+    inst = None
+    for m in PAIR_RE.finditer(text.upper()):
+        cand = m.group(1)
+        if cand in names:
+            inst = cand
+            break
+    if not inst:
+        return None
+    now = datetime.now(TZ)
+    low = text.lower()
+    if "today" in low:
+        d1 = d2 = now
+    elif "yesterday" in low:
+        d1 = d2 = now - timedelta(days=1)
+    elif "this week" in low or "last week" in low:
+        days = now.weekday() + 1
+        monday = now - timedelta(days=days - 1)
+        if "last week" in low:
+            monday -= timedelta(days=7)
+        friday = monday + timedelta(days=4)
+        d1 = monday
+        d2 = now if now.weekday() < 5 else friday
+    else:
+        return None
+    pip = PIP_SIZES.get(inst)
+    if not pip and inst.endswith("JPY"):
+        pip = 0.01
+    elif not pip and len(inst) == 6 and inst.isalpha():
+        pip = 0.0001
+    return {"price": True, "instrument": inst,
+            "from": d1.strftime("%Y-%m-%d"), "to": d2.strftime("%Y-%m-%d"),
+            "metric": metric, "pip_size": pip}
 
 def exness_answer(question):
     if not (EXN_KEY and EXN_PRIV and EXN_ACC):
@@ -343,26 +411,53 @@ def exness_answer(question):
     except Exception as e:
         print("instruments error:", e)
         names = []
-    now = datetime.now(TZ)
-    sysmsg = (PLAN_SYSTEM.replace("{date}", now.strftime("%Y-%m-%d"))
-              .replace("{weekday}", now.strftime("%A"))
-              .replace("{list}", ", ".join(names[:400]) or "unknown"))
-    out = ai(sysmsg, [], question, None, 0, False)
-    m = re.search(r"\{.*\}", out or "", re.S)
-    if not m:
-        return None
-    plan = json.loads(m.group(0))
+
+    plan = None
+    try:
+        plan = quick_plan(question, names)
+    except Exception:
+        plan = None
+
+    if plan is None:
+        now = datetime.now(TZ)
+        sysmsg = (PLAN_SYSTEM.replace("{date}", now.strftime("%Y-%m-%d"))
+                  .replace("{weekday}", now.strftime("%A"))
+                  .replace("{list}", ", ".join(names[:400]) or "unknown"))
+        out = ai(sysmsg, [], question, None, 0, False)
+        m = re.search(r"\{.*\}", out or "", re.S)
+        if not m:
+            return None
+        try:
+            plan = json.loads(m.group(0))
+        except Exception:
+            return None
+
     if not plan.get("price"):
         return None
-    inst, d1, d2 = plan["instrument"], plan["from"], plan["to"]
-    end_excl = (datetime.strptime(d2, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
-    c = parse_candles(get_candles(inst, d1, end_excl))
+    inst = plan.get("instrument")
+    if inst not in names:
+        return None
+    if plan.get("metric") not in VALID_METRICS:
+        return None
+    try:
+        d1 = datetime.strptime(plan["from"], "%Y-%m-%d")
+        d2 = datetime.strptime(plan["to"], "%Y-%m-%d")
+    except (KeyError, ValueError):
+        return None
+    if d1 > d2 or (d2 - d1).days > 366:
+        return None
+    end_excl = (d2 + timedelta(days=1)).strftime("%Y-%m-%d")
+    try:
+        c = parse_candles(get_candles(inst, d1.strftime("%Y-%m-%d"), end_excl))
+    except Exception as e:
+        print("candles error:", e)
+        return None
     if not c:
         return None
     hi, lo = max(x[2] for x in c), min(x[3] for x in c)
     o, cl = c[0][1], c[-1][4]
     pip = plan.get("pip_size")
-    metric = plan.get("metric", "low")
+    metric = plan["metric"]
     if metric == "low":
         return fmt(lo)
     if metric == "high":
@@ -376,13 +471,22 @@ def exness_answer(question):
     diff = abs(o - cl)
     return str(round(diff / pip)) if pip else fmt(diff)
 
+PRICE_HINT = re.compile(
+    r"\b(price|high|low|open|close|range|pip|pips|move|moved|candle|"
+    r"gold|xau|xag|eur|usd|gbp|jpy|chf|aud|nzd|cad|"
+    r"btc|eth|oil|nas|us30|ustec|spx|dxy)\b", re.I)
+
+def looks_like_price_question(t):
+    return bool(PRICE_HINT.search(t)) and "?" in t
+
 def answer_question(text):
-    try:
-        a = exness_answer(text)
-        if a:
-            return a
-    except Exception as e:
-        print("exness error:", e)
+    if looks_like_price_question(text):
+        try:
+            a = exness_answer(text)
+            if a:
+                return a
+        except Exception as e:
+            print("exness error:", e)
     return ai(SYSTEM, [], text, None, 0)
 
 def exness_test(instr):
@@ -416,7 +520,7 @@ threading.Thread(
     daemon=True).start()
 
 client = TelegramClient(StringSession(SESSION), API_ID, API_HASH)
-bot_client = TelegramClient(StringSession(), API_ID, API_HASH)
+bot_client = TelegramClient(StringSession(BOT_SESSION), API_ID, API_HASH)
 
 # ---------------- saved settings and memory ----------------
 
@@ -602,20 +706,19 @@ async def handler(event):
     text = event.raw_text or ""
     img = await get_image(event)
     if img[0]:
-        q = await asyncio.to_thread(
-            ai, "You read images accurately.", [],
-            "Read this image. If it contains a question, reply with ONLY that question. "
-            "Otherwise reply exactly: NO_QUESTION", img, 0, False)
-        if not q or "NO_QUESTION" in q:
-            if "?" in text:
-                q = text
-            else:
-                return
+        prompt = (
+            (text + "\n\n" if text else "") +
+            "If the image contains a question, answer it. If it contains price data "
+            "(a chart, candles, numbers), state the instrument and what you can read. "
+            "Otherwise react briefly. If there is nothing answerable, reply NO_QUESTION."
+        )
+        answer = await asyncio.to_thread(ai, SYSTEM, [], prompt, img, 0, True)
+        if not answer or "NO_QUESTION" in answer:
+            return
     else:
         if "?" not in text:
             return
-        q = text
-    answer = await asyncio.to_thread(answer_question, q)
+        answer = await asyncio.to_thread(answer_question, text)
     if not answer:
         return
     for g in targets:
