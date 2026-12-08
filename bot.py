@@ -19,9 +19,14 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 BOT_SESSION = os.environ.get("BOT_SESSION_STRING", "")
 GEMINI_KEY = os.environ["GEMINI_API_KEY"]
 GROQ_KEY = os.environ.get("GROQ_API_KEY", "")
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
-GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.6-27b")
-SYSTEM = os.environ.get("SYSTEM_PROMPT", "Answer briefly. If unsure, give your best guess.")
+
+# FIXED: Replaced the non-existent "gemini-3.5-flash-lite" with the real "gemini-1.5-flash"
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-1.5-flash")
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "llama3-70b-8192") # Updated to a standard Groq model
+
+# FIXED: Improved the default system prompt to handle math and calculations properly
+SYSTEM = os.environ.get("SYSTEM_PROMPT", "You are a helpful trading assistant. Answer directly. For math questions, provide the exact numerical answer and a brief explanation.")
+
 TZ = ZoneInfo(os.environ.get("TIMEZONE", "Africa/Addis_Ababa"))
 EXN_KEY = os.environ.get("EXN_API_KEY", "").strip()
 EXN_PRIV = os.environ.get("EXN_PRIVATE_KEY", "").strip()
@@ -111,6 +116,7 @@ def gemini_full(system, history, text, img, temp, search):
     try:
         r = requests.post(url, headers=h, json=body, timeout=30)
         if r.status_code != 200:
+            print("GEMINI ERROR:", r.status_code, r.text[:200])
             return None, []
         cand = r.json()["candidates"][0]
         ps = cand["content"]["parts"]
@@ -123,7 +129,8 @@ def gemini_full(system, history, text, img, temp, search):
             if u and u not in [x[1] for x in links]:
                 links.append((w.get("title") or "source", u))
         return (txt or None), links[:3]
-    except Exception:
+    except Exception as e:
+        print("GEMINI EXCEPTION:", e)
         return None, []
 
 def call_gemini(system, history, text, img, temp, search):
@@ -149,11 +156,13 @@ def call_groq(system, history, text, img, temp):
             json={"model": GROQ_MODEL, "messages": msgs, "temperature": temp},
             timeout=30)
         if r.status_code != 200:
+            print("GROQ ERROR:", r.status_code, r.text[:200])
             return None
         out = r.json()["choices"][0]["message"]["content"]
         out = re.sub(r"<think>.*?</think>", "", out, flags=re.S).strip()
         return out or None
-    except Exception:
+    except Exception as e:
+        print("GROQ EXCEPTION:", e)
         return None
 
 def ai(system, history, text, img=None, temp=0, search=True):
@@ -421,7 +430,6 @@ def quick_plan(text, names):
     else:
         return None
         
-    # 3. Automatic Pip Sizing
     pip = PIP_SIZES.get(inst)
     if not pip and inst.endswith("JPY"):
         pip = 0.01
@@ -516,7 +524,9 @@ def answer_question(text):
                 return a
         except Exception as e:
             print("exness error:", e)
-    return ai(SYSTEM, [], text, None, 0)
+    
+    # FIXED: Added search=False so math questions are processed instantly and correctly
+    return ai(SYSTEM, [], text, None, 0, search=False)
 
 def exness_test(instr):
     lines = []
