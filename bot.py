@@ -358,7 +358,16 @@ METRIC_WORDS = [
 ]
 
 PIP_SIZES = {"XAUUSD": 0.1, "XAGUSD": 0.001}
-PAIR_RE = re.compile(r"\b([A-Z]{3,5}USD|[A-Z]{6}|US30|USTEC|NAS100|SPX500|XAUUSD|XAGUSD|BTCUSD|ETHUSD)\b")
+ALIASES = {
+    "US TECH 100": "USTEC",
+    "US100": "USTEC",
+    "NAS100": "USTEC",
+    "US TECH": "USTEC",
+    "US500": "SPX500",
+    "GOLD": "XAUUSD",
+    "SILVER": "XAGUSD"
+}
+PAIR_RE = re.compile(r"\b(US\s*Tech\s*100|US\s*100|USTEC|NAS100|US30|SPX500|XAUUSD|XAGUSD|BTCUSD|ETHUSD|[A-Z]{3,5}USD|[A-Z]{6})\b", re.I)
 
 def quick_plan(text, names):
     if "?" not in text:
@@ -370,14 +379,31 @@ def quick_plan(text, names):
             break
     if not metric:
         return None
+        
     inst = None
     for m in PAIR_RE.finditer(text.upper()):
-        cand = m.group(1)
+        cand = m.group(1).upper()
+        if cand in ALIASES:
+            cand = ALIASES[cand]
+        elif cand.replace(" ", "") in ALIASES:
+            cand = ALIASES[cand.replace(" ", "")]
+            
+        # 1. Exact match
         if cand in names:
             inst = cand
             break
+            
+        # 2. Suffix match (e.g., EURUSD matches EURUSDm)
+        for n in names:
+            if n.upper().startswith(cand):
+                inst = n
+                break
+        if inst:
+            break
+
     if not inst:
         return None
+        
     now = datetime.now(TZ)
     low = text.lower()
     if "today" in low:
@@ -394,11 +420,14 @@ def quick_plan(text, names):
         d2 = now if now.weekday() < 5 else friday
     else:
         return None
+        
+    # 3. Automatic Pip Sizing
     pip = PIP_SIZES.get(inst)
     if not pip and inst.endswith("JPY"):
         pip = 0.01
-    elif not pip and len(inst) == 6 and inst.isalpha():
+    elif not pip and len(inst) >= 6 and inst[:6].isalpha():
         pip = 0.0001
+        
     return {"price": True, "instrument": inst,
             "from": d1.strftime("%Y-%m-%d"), "to": d2.strftime("%Y-%m-%d"),
             "metric": metric, "pip_size": pip}
@@ -703,24 +732,31 @@ async def handler(event):
             targets.append(r["target"])
     if not targets:
         return
+        
     text = event.raw_text or ""
     img = await get_image(event)
+    
+    # Extract the question from the image
     if img[0]:
-        prompt = (
-            (text + "\n\n" if text else "") +
-            "If the image contains a question, answer it. If it contains price data "
-            "(a chart, candles, numbers), state the instrument and what you can read. "
-            "Otherwise react briefly. If there is nothing answerable, reply NO_QUESTION."
+        extract_prompt = (
+            "Extract any trading, price, or math question from this image. "
+            "Output ONLY the exact question text. If there is no question, output exactly: NO_QUESTION."
         )
-        answer = await asyncio.to_thread(ai, SYSTEM, [], prompt, img, 0, True)
-        if not answer or "NO_QUESTION" in answer:
+        extracted = await asyncio.to_thread(
+            ai, "You extract text from images.", [], extract_prompt, img, 0, False)
+        
+        if extracted and "NO_QUESTION" not in extracted:
+            text = (text + "\n" + extracted).strip()
+        elif not text:
             return
-    else:
-        if "?" not in text:
-            return
-        answer = await asyncio.to_thread(answer_question, text)
+
+    if "?" not in text:
+        return
+        
+    answer = await asyncio.to_thread(answer_question, text)
     if not answer:
         return
+        
     for g in targets:
         try:
             await client.send_message(g, answer[:4000])
