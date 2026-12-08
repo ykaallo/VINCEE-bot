@@ -759,15 +759,15 @@ def make_userbot(cl, label):
         if "?" not in text:
             return
 
-        answer = await asyncio.to_thread(answer_question, text)
-if not answer:
-    return
+                answer = await asyncio.to_thread(answer_question, text)
+        if not answer:
+            return
 
-for g in targets:
-    try:
-        await cl.send_message(g, answer[:4000])
-    except Exception:
-        pass
+        for g in targets:
+            try:
+                await cl.send_message(g, answer[:4000])
+            except Exception:
+                pass
 
 make_userbot(client, "1")
 if client2:
