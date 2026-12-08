@@ -760,15 +760,14 @@ def make_userbot(cl, label):
             return
 
         answer = await asyncio.to_thread(answer_question, text)
-        if not answer:
-            return
+if not answer:
+    return
 
-        await asyncio.sleep(random.randint(1, 2))
-        for g in targets:
-            try:
-                await cl.send_message(g, answer[:4000])
-            except Exception:
-                pass
+for g in targets:
+    try:
+        await cl.send_message(g, answer[:4000])
+    except Exception:
+        pass
 
 make_userbot(client, "1")
 if client2:
