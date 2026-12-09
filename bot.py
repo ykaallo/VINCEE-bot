@@ -18,10 +18,10 @@ SESSION = os.environ["SESSION_STRING"]
 SESSION_2 = os.environ.get("SESSION_STRING_2", "").strip()
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 BOT_SESSION = os.environ.get("BOT_SESSION_STRING", "")
-GEMINI_KEY = os.environ["GEMINI_API_KEY"]
-GROQ_KEY = os.environ.get("GROQ_API_KEY", "")
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
-GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.6-27b")
+GEMINI_KEY = os.environ["GEMINI_API_KEY"].strip()
+GROQ_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-flash-latest").strip()
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.6-27b").strip()
 SYSTEM = os.environ.get("SYSTEM_PROMPT", "Answer briefly. If unsure, give your best guess.")
 TZ = ZoneInfo(os.environ.get("TIMEZONE", "Africa/Addis_Ababa"))
 EXN_KEY = os.environ.get("EXN_API_KEY", "").strip()
@@ -32,6 +32,7 @@ MAX_MEM = 100
 UA = {"User-Agent": "VinceyBot/1.0 (telegram bot)"}
 WANT_IMG = re.compile(
     r"\b(image|images|picture|pictures|pic|pics|photo|photos|look like|looks like|show me)\b", re.I)
+LAST_ERR = {"gemini": "", "groq": ""}
 
 VINCEY_SYSTEM = (
     "You are Vincey, the user's loving, playful, caring online girlfriend, chatting on Telegram. "
@@ -98,11 +99,21 @@ def gemini_full(system, history, text, img, temp, search):
     h = {"x-goog-api-key": GEMINI_KEY}
     try:
         r = requests.post(url, headers=h, json=body, timeout=30)
+        if r.status_code != 200 and "tools" in body:
+            LAST_ERR["gemini"] = f"{r.status_code} with search: {r.text[:150]}"
+            body.pop("tools")
+            r = requests.post(url, headers=h, json=body, timeout=30)
         if r.status_code != 200:
+            LAST_ERR["gemini"] = f"{r.status_code}: {r.text[:200]}"
+            print("gemini error:", LAST_ERR["gemini"])
             return None, []
         cand = r.json()["candidates"][0]
-        ps = cand["content"]["parts"]
-        txt = "".join(p.get("text", "") for p in ps).strip()
+        ps = (cand.get("content") or {}).get("parts") or []
+        txt = "".join(p.get("text", "") for p in ps if not p.get("thought")).strip()
+        if not txt:
+            LAST_ERR["gemini"] = "empty answer, finish: " + str(cand.get("finishReason"))
+            print("gemini error:", LAST_ERR["gemini"])
+            return None, []
         links = []
         chunks = (cand.get("groundingMetadata") or {}).get("groundingChunks") or []
         for ch in chunks:
@@ -110,8 +121,11 @@ def gemini_full(system, history, text, img, temp, search):
             u = w.get("uri")
             if u and u not in [x[1] for x in links]:
                 links.append((w.get("title") or "source", u))
-        return (txt or None), links[:3]
-    except Exception:
+        LAST_ERR["gemini"] = ""
+        return txt, links[:3]
+    except Exception as e:
+        LAST_ERR["gemini"] = "exception: " + str(e)[:200]
+        print("gemini error:", LAST_ERR["gemini"])
         return None, []
 
 def call_gemini(system, history, text, img, temp, search):
@@ -119,6 +133,7 @@ def call_gemini(system, history, text, img, temp, search):
 
 def call_groq(system, history, text, img, temp):
     if not GROQ_KEY:
+        LAST_ERR["groq"] = "no GROQ_API_KEY set"
         return None
     msgs = [{"role": "system", "content": system}]
     for h in history:
@@ -137,11 +152,19 @@ def call_groq(system, history, text, img, temp):
             json={"model": GROQ_MODEL, "messages": msgs, "temperature": temp},
             timeout=30)
         if r.status_code != 200:
+            LAST_ERR["groq"] = f"{r.status_code}: {r.text[:200]}"
+            print("groq error:", LAST_ERR["groq"])
             return None
         out = r.json()["choices"][0]["message"]["content"]
-        out = re.sub(r"<think>.*?</think>", "", out, flags=re.S).strip()
-        return out or None
-    except Exception:
+        out = re.sub(r"<think>.*?</think>", "", out or "", flags=re.S).strip()
+        if not out:
+            LAST_ERR["groq"] = "empty answer"
+            return None
+        LAST_ERR["groq"] = ""
+        return out
+    except Exception as e:
+        LAST_ERR["groq"] = "exception: " + str(e)[:200]
+        print("groq error:", LAST_ERR["groq"])
         return None
 
 def ai(system, history, text, img=None, temp=0, search=True):
@@ -153,6 +176,16 @@ def ai_full(system, history, text, img=None, temp=0, search=True):
     if t:
         return t, links
     return call_groq(system, history, text, img, temp), []
+
+def ai_test():
+    lines = [f"Gemini model: {MODEL}", f"Groq: key {'set' if GROQ_KEY else 'MISSING'}, model {GROQ_MODEL}"]
+    t, _ = gemini_full("Reply with the single word OK.", [], "ping", None, 0, False)
+    lines.append("Gemini plain: OK" if t else "Gemini plain FAIL: " + LAST_ERR["gemini"])
+    t, _ = gemini_full("Reply with the single word OK.", [], "ping", None, 0, True)
+    lines.append("Gemini + search: OK" if t else "Gemini + search FAIL: " + LAST_ERR["gemini"])
+    g = call_groq("Reply with the single word OK.", [], "ping", None, 0)
+    lines.append("Groq: OK" if g else "Groq FAIL: " + LAST_ERR["groq"])
+    return "\n".join(lines)
 
 async def get_image(event):
     try:
@@ -594,7 +627,7 @@ def trim(hist):
 loaders = []
 
 def make_userbot(cl, label):
-    st = {"routes": [], "mode": "auto", "start": 17, "end": 24}
+    st = {"routes": [], "mode": "auto", "start": 17, "end": 24, "comment": []}
     if label == "1" and _env_target:
         st["routes"] = [{"watch": w, "target": _env_target} for w in _env_watch]
     holder = {"cfg": None}
@@ -616,6 +649,7 @@ def make_userbot(cl, label):
             routes = "none"
         return (f"Account {label}\n"
                 f"Routes (watching -> target):\n{routes}\n"
+                f"First-comment groups: {', '.join(st['comment']) or 'none'}\n"
                 f"Mode: {st['mode']} (auto = Sunday {st['start']}:00-{st['end']}:00)\n"
                 f"Answering now: {'YES' if is_active() else 'NO'}")
 
@@ -632,7 +666,7 @@ def make_userbot(cl, label):
         elif data.get("target"):
             st["routes"] = [{"watch": norm(a), "target": norm(data["target"])}
                             for a in data.get("allowed", [])]
-        for k in ("mode", "start", "end"):
+        for k in ("mode", "start", "end", "comment"):
             if k in data:
                 st[k] = data[k]
         holder["cfg"] = m
@@ -686,6 +720,19 @@ def make_userbot(cl, label):
                     st["routes"] = keep
                     await save()
                     msg = (f"Removed: {', '.join(gone)}" if gone else "Not found") + "\n\n" + status_text()
+            elif c == "/comment":
+                if not arg:
+                    msg = "Use: /comment groupname   (or /comment off)"
+                elif arg.lower() == "off":
+                    st["comment"] = []
+                    await save()
+                    msg = "First-comment mode off.\n\n" + status_text()
+                else:
+                    n = norm(arg)
+                    if n not in st["comment"]:
+                        st["comment"].append(n)
+                    await save()
+                    msg = f"Will comment first in: {n}\n\n" + status_text()
             elif c == "/clear":
                 st["routes"] = []
                 await save()
@@ -708,13 +755,16 @@ def make_userbot(cl, label):
                 st["start"], st["end"] = a, b
                 await save()
                 msg = f"Sunday window: {a}:00-{b}:00\n\n" + status_text()
+            elif c == "/ai":
+                msg = await asyncio.to_thread(ai_test)
             elif c == "/exness":
                 msg = await asyncio.to_thread(exness_test, (tokens[0] if tokens else "USTEC").upper())
             elif c == "/list":
                 msg = status_text()
             else:
-                msg = ("Commands: /add watching, target | /remove watching | /clear | "
-                       "/run | /close | /auto | /hours 17 24 | /exness USTEC | /list")
+                msg = ("Commands: /add watching, target | /remove watching | /comment group | "
+                       "/comment off | /clear | /run | /close | /auto | /hours 17 24 | "
+                       "/ai | /exness USTEC | /list")
         except Exception as e:
             msg = f"Error: {e}"
         await cl.send_message("me", msg[:4000])
@@ -725,15 +775,18 @@ def make_userbot(cl, label):
             return
         if not (event.is_channel or event.is_group):
             return
-        if not st["routes"]:
-            return
         chat = await event.get_chat()
         name = ((getattr(chat, "title", "") or "") + " " + (getattr(chat, "username", "") or "")).lower()
+
+        fwd = event.message.fwd_from
+        is_post_copy = bool(event.is_group and fwd and getattr(fwd, "channel_post", None))
+        reply_here = is_post_copy and any(c in name for c in st["comment"])
+
         targets = []
         for r in st["routes"]:
             if r["watch"] in name and r["target"] not in targets:
                 targets.append(r["target"])
-        if not targets:
+        if not reply_here and not targets:
             return
 
         text = event.raw_text or ""
@@ -759,6 +812,11 @@ def make_userbot(cl, label):
         if not answer:
             return
 
+        if reply_here:
+            try:
+                await event.reply(answer[:4000])
+            except Exception as e:
+                print("comment error:", e)
         for g in targets:
             try:
                 await cl.send_message(g, answer[:4000])
