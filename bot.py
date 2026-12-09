@@ -1,14 +1,18 @@
 import os, io, re, json, time, base64, hashlib, asyncio, threading, requests
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from datetime import datetime, timedelta
 from urllib.parse import urlencode, quote
 from zoneinfo import ZoneInfo
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from requests.adapters import HTTPAdapter
 
 loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
+loop.set_default_executor(ThreadPoolExecutor(max_workers=32))
 
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
+from telethon.tl.types import ChannelParticipantsAdmins
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -20,19 +24,33 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 BOT_SESSION = os.environ.get("BOT_SESSION_STRING", "")
 GEMINI_KEY = os.environ["GEMINI_API_KEY"].strip()
 GROQ_KEY = os.environ.get("GROQ_API_KEY", "").strip()
-MODEL = os.environ.get("GEMINI_MODEL", "gemini-flash-latest").strip()
-GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.6-27b").strip()
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+MODEL2 = os.environ.get("GEMINI_MODEL_2", "gemini-2.5-flash-lite").strip()
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
 SYSTEM = os.environ.get("SYSTEM_PROMPT", "Answer briefly. If unsure, give your best guess.")
 TZ = ZoneInfo(os.environ.get("TIMEZONE", "Africa/Addis_Ababa"))
 EXN_KEY = os.environ.get("EXN_API_KEY", "").strip()
 EXN_PRIV = os.environ.get("EXN_PRIVATE_KEY", "").strip()
 EXN_ACC = os.environ.get("EXN_ACCOUNT_ID", "").strip()
 EXN_HOST = os.environ.get("EXN_HOST", "https://api.exness.com").strip()
+HEDGE = float(os.environ.get("HEDGE_SECONDS", "2.5"))
+GEM_TIMEOUT = float(os.environ.get("GEMINI_TIMEOUT", "15"))
+SEARCH_USERBOT = os.environ.get("SEARCH_USERBOT", "0").strip() == "1"
+WARM = [x.strip().upper() for x in os.environ.get("WARM", "USTEC,XAUUSD").split(",") if x.strip()]
+WARM_EVERY = int(os.environ.get("WARM_EVERY", "30"))
+CACHE_TTL = 45
 MAX_MEM = 100
 UA = {"User-Agent": "VinceyBot/1.0 (telegram bot)"}
 WANT_IMG = re.compile(
     r"\b(image|images|picture|pictures|pic|pics|photo|photos|look like|looks like|show me)\b", re.I)
 LAST_ERR = {"gemini": "", "groq": ""}
+THINK_BAD = set()
+EXTRACT = ("Extract any trading, price, or math question from this image. "
+           "Output ONLY the exact question text. If there is no question, output exactly: NO_QUESTION.")
+
+S = requests.Session()
+S.mount("https://", HTTPAdapter(pool_connections=20, pool_maxsize=32))
+POOL = ThreadPoolExecutor(max_workers=16)
 
 VINCEY_SYSTEM = (
     "You are Vincey, the user's loving, playful, caring online girlfriend, chatting on Telegram. "
@@ -80,58 +98,85 @@ def touch():
     global mem_dirty
     mem_dirty = True
 
-# ---------------- AI (Gemini first, Groq as backup) ----------------
+# ---------------- AI: Gemini, backup Gemini, Groq (raced, fastest wins) ----------------
 
-def gemini_full(system, history, text, img, temp, search):
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
+def race(fns, hedge):
+    pending = set()
+    nxt = 0
+    while True:
+        if nxt < len(fns) and not pending:
+            pending.add(POOL.submit(fns[nxt]))
+            nxt += 1
+        if not pending:
+            return None
+        done, pending = wait(pending, timeout=(hedge if nxt < len(fns) else None),
+                             return_when=FIRST_COMPLETED)
+        for f in done:
+            try:
+                r = f.result()
+            except Exception:
+                r = None
+            if r:
+                return r
+        if not done and nxt < len(fns):
+            pending.add(POOL.submit(fns[nxt]))
+            nxt += 1
+
+def gem(model, system, history, text, img, temp, search, tokens):
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     contents = [{"role": h["role"], "parts": [{"text": h["text"]}]} for h in history]
     parts = [{"text": text}]
     if img and img[0]:
         parts.append({"inline_data": {"mime_type": img[1], "data": base64.b64encode(img[0]).decode()}})
     contents.append({"role": "user", "parts": parts})
-    body = {
-        "system_instruction": {"parts": [{"text": system}]},
-        "contents": contents,
-        "generationConfig": {"temperature": temp},
-    }
+    gc = {"temperature": temp, "maxOutputTokens": tokens}
+    if model not in THINK_BAD:
+        gc["thinkingConfig"] = {"thinkingBudget": 0}
+    body = {"system_instruction": {"parts": [{"text": system}]},
+            "contents": contents, "generationConfig": gc}
     if search:
         body["tools"] = [{"google_search": {}}]
     h = {"x-goog-api-key": GEMINI_KEY}
+    r = None
+    for _ in range(3):
+        try:
+            r = S.post(url, headers=h, json=body, timeout=GEM_TIMEOUT)
+        except Exception as e:
+            LAST_ERR["gemini"] = "exception: " + str(e)[:150]
+            return None
+        if r.status_code == 200:
+            break
+        LAST_ERR["gemini"] = f"{model} {r.status_code}: {r.text[:150]}"
+        if r.status_code == 400:
+            if "thinkingConfig" in gc:
+                THINK_BAD.add(model)
+                gc.pop("thinkingConfig")
+                continue
+            if "tools" in body:
+                body.pop("tools")
+                continue
+        return None
+    else:
+        return None
     try:
-        r = requests.post(url, headers=h, json=body, timeout=30)
-        if r.status_code != 200 and "tools" in body:
-            LAST_ERR["gemini"] = f"{r.status_code} with search: {r.text[:150]}"
-            body.pop("tools")
-            r = requests.post(url, headers=h, json=body, timeout=30)
-        if r.status_code != 200:
-            LAST_ERR["gemini"] = f"{r.status_code}: {r.text[:200]}"
-            print("gemini error:", LAST_ERR["gemini"])
-            return None, []
         cand = r.json()["candidates"][0]
         ps = (cand.get("content") or {}).get("parts") or []
         txt = "".join(p.get("text", "") for p in ps if not p.get("thought")).strip()
         if not txt:
-            LAST_ERR["gemini"] = "empty answer, finish: " + str(cand.get("finishReason"))
-            print("gemini error:", LAST_ERR["gemini"])
-            return None, []
+            LAST_ERR["gemini"] = f"{model} empty answer"
+            return None
         links = []
-        chunks = (cand.get("groundingMetadata") or {}).get("groundingChunks") or []
-        for ch in chunks:
+        for ch in (cand.get("groundingMetadata") or {}).get("groundingChunks") or []:
             w = ch.get("web") or {}
             u = w.get("uri")
             if u and u not in [x[1] for x in links]:
                 links.append((w.get("title") or "source", u))
-        LAST_ERR["gemini"] = ""
         return txt, links[:3]
     except Exception as e:
-        LAST_ERR["gemini"] = "exception: " + str(e)[:200]
-        print("gemini error:", LAST_ERR["gemini"])
-        return None, []
+        LAST_ERR["gemini"] = "parse: " + str(e)[:150]
+        return None
 
-def call_gemini(system, history, text, img, temp, search):
-    return gemini_full(system, history, text, img, temp, search)[0]
-
-def call_groq(system, history, text, img, temp):
+def groq(system, history, text, img, temp):
     if not GROQ_KEY:
         LAST_ERR["groq"] = "no GROQ_API_KEY set"
         return None
@@ -145,46 +190,64 @@ def call_groq(system, history, text, img, temp):
     else:
         content = text
     msgs.append({"role": "user", "content": content})
-    try:
-        r = requests.post(
-            "https://api.groq.com/openai/v1/chat/completions",
-            headers={"Authorization": "Bearer " + GROQ_KEY},
-            json={"model": GROQ_MODEL, "messages": msgs, "temperature": temp},
-            timeout=30)
-        if r.status_code != 200:
-            LAST_ERR["groq"] = f"{r.status_code}: {r.text[:200]}"
-            print("groq error:", LAST_ERR["groq"])
+    body = {"model": GROQ_MODEL, "messages": msgs, "temperature": temp,
+            "max_completion_tokens": 600}
+    if "groq" not in THINK_BAD:
+        body["reasoning_effort"] = "none"
+    r = None
+    for _ in range(2):
+        try:
+            r = S.post("https://api.groq.com/openai/v1/chat/completions",
+                       headers={"Authorization": "Bearer " + GROQ_KEY},
+                       json=body, timeout=GEM_TIMEOUT)
+        except Exception as e:
+            LAST_ERR["groq"] = "exception: " + str(e)[:150]
             return None
+        if r.status_code == 200:
+            break
+        LAST_ERR["groq"] = f"{r.status_code}: {r.text[:150]}"
+        if r.status_code == 400 and "reasoning_effort" in body:
+            THINK_BAD.add("groq")
+            body.pop("reasoning_effort")
+            continue
+        return None
+    else:
+        return None
+    try:
         out = r.json()["choices"][0]["message"]["content"]
         out = re.sub(r"<think>.*?</think>", "", out or "", flags=re.S).strip()
         if not out:
             LAST_ERR["groq"] = "empty answer"
             return None
-        LAST_ERR["groq"] = ""
-        return out
+        return out, []
     except Exception as e:
-        LAST_ERR["groq"] = "exception: " + str(e)[:200]
-        print("groq error:", LAST_ERR["groq"])
+        LAST_ERR["groq"] = "parse: " + str(e)[:150]
         return None
 
-def ai(system, history, text, img=None, temp=0, search=True):
-    return (call_gemini(system, history, text, img, temp, search)
-            or call_groq(system, history, text, img, temp))
+def ai_full(system, history, text, img=None, temp=0, search=True, tokens=800):
+    fns = [
+        lambda: gem(MODEL, system, history, text, img, temp, search, tokens),
+        lambda: gem(MODEL2, system, history, text, img, temp, False, tokens),
+        lambda: groq(system, history, text, img, temp),
+    ]
+    r = race(fns, HEDGE)
+    return r if r else (None, [])
 
-def ai_full(system, history, text, img=None, temp=0, search=True):
-    t, links = gemini_full(system, history, text, img, temp, search)
-    if t:
-        return t, links
-    return call_groq(system, history, text, img, temp), []
+def ai(system, history, text, img=None, temp=0, search=True, tokens=800):
+    return ai_full(system, history, text, img, temp, search, tokens)[0]
 
 def ai_test():
-    lines = [f"Gemini model: {MODEL}", f"Groq: key {'set' if GROQ_KEY else 'MISSING'}, model {GROQ_MODEL}"]
-    t, _ = gemini_full("Reply with the single word OK.", [], "ping", None, 0, False)
-    lines.append("Gemini plain: OK" if t else "Gemini plain FAIL: " + LAST_ERR["gemini"])
-    t, _ = gemini_full("Reply with the single word OK.", [], "ping", None, 0, True)
-    lines.append("Gemini + search: OK" if t else "Gemini + search FAIL: " + LAST_ERR["gemini"])
-    g = call_groq("Reply with the single word OK.", [], "ping", None, 0)
-    lines.append("Groq: OK" if g else "Groq FAIL: " + LAST_ERR["groq"])
+    sysm = "Reply with the single word OK."
+    lines = [f"Gemini: {MODEL} | backup: {MODEL2}",
+             f"Groq: key {'set' if GROQ_KEY else 'MISSING'}, model {GROQ_MODEL}"]
+    tests = (("Gemini", "gemini", lambda: gem(MODEL, sysm, [], "ping", None, 0, False, 200)),
+             ("Gemini backup", "gemini", lambda: gem(MODEL2, sysm, [], "ping", None, 0, False, 200)),
+             ("Groq", "groq", lambda: groq(sysm, [], "ping", None, 0)))
+    for label, key, fn in tests:
+        t0 = time.time()
+        r = fn()
+        ms = int((time.time() - t0) * 1000)
+        lines.append(f"{label}: OK {ms} ms" if r else f"{label} FAIL: {LAST_ERR[key]}")
     return "\n".join(lines)
 
 async def get_image(event):
@@ -202,7 +265,7 @@ async def get_image(event):
 
 def wiki_image(term):
     try:
-        r = requests.get("https://en.wikipedia.org/w/api.php", params={
+        r = S.get("https://en.wikipedia.org/w/api.php", params={
             "action": "query", "generator": "search", "gsrsearch": term, "gsrlimit": 5,
             "prop": "pageimages", "piprop": "thumbnail", "pithumbsize": 900,
             "format": "json"}, headers=UA, timeout=20)
@@ -210,7 +273,7 @@ def wiki_image(term):
         for p in sorted(pages.values(), key=lambda x: x.get("index", 99)):
             th = p.get("thumbnail") or {}
             if th.get("source"):
-                im = requests.get(th["source"], headers=UA, timeout=30)
+                im = S.get(th["source"], headers=UA, timeout=30)
                 if im.status_code == 200 and len(im.content) < 9000000:
                     title = p["title"]
                     page = "https://en.wikipedia.org/wiki/" + quote(title.replace(" ", "_"))
@@ -250,7 +313,7 @@ def exn_get(host, path):
     headers = {"EXN-API-KEY": EXN_KEY, "EXN-IDEMPOTENCY-KEY": "",
                "EXN-TIMESTAMP": str(ts), "EXN-SIGN-VERSION": "1",
                "EXN-DATA": b64u(pb), "EXN-SIGN": b64u(load_priv().sign(pb))}
-    return requests.get(host.rstrip("/") + path, headers=headers, timeout=30)
+    return S.get(host.rstrip("/") + path, headers=headers, timeout=15)
 
 def find_host(o):
     if isinstance(o, str):
@@ -272,9 +335,9 @@ def find_host(o):
 
 _gateway = None
 _gateway_at = 0
-def get_gateway():
+def get_gateway(force=False):
     global _gateway, _gateway_at
-    if _gateway and time.time() - _gateway_at < 3600:
+    if not force and _gateway and time.time() - _gateway_at < 3600:
         return _gateway
     try:
         r = exn_get(EXN_HOST, f"/v1/trading/access-point?account_id={EXN_ACC}")
@@ -300,9 +363,9 @@ def names_from(o, out=None):
 
 _instr = None
 _instr_at = 0
-def get_instruments():
+def get_instruments(force=False):
     global _instr, _instr_at
-    if _instr and time.time() - _instr_at < 3600:
+    if not force and _instr and time.time() - _instr_at < 3600:
         return _instr
     r = exn_get(get_gateway(), f"/v1/configuration/accounts/{EXN_ACC}/instruments")
     if r.status_code != 200:
@@ -364,6 +427,16 @@ def parse_candles(data):
             out.append((t, o, h, l, cl))
     return sorted(out, key=lambda x: _ts(x[0]))
 
+_cc = {}
+def cached_candles(inst, d1, end_excl, force=False):
+    key = (inst, d1, end_excl)
+    e = _cc.get(key)
+    if not force and e and time.time() - e[0] < CACHE_TTL:
+        return e[1]
+    c = parse_candles(get_candles(inst, d1, end_excl))
+    _cc[key] = (time.time(), c)
+    return c
+
 def fmt(x):
     return f"{x:.5f}".rstrip("0").rstrip(".")
 
@@ -375,20 +448,48 @@ METRIC_WORDS = [
     (re.compile(r"\b(open|opened|opening)\b", re.I), "open"),
     (re.compile(r"\b(close|closed|closing)\b", re.I), "close"),
     (re.compile(r"\b(range|span)\b", re.I), "range"),
-    (re.compile(r"\b(move|moved|movement|change|changed|pip|pips)\b", re.I), "move"),
+    (re.compile(r"\b(move|moved|movement|change|changed|drop|dropped|pip|pips)\b", re.I), "move"),
 ]
 
 PIP_SIZES = {"XAUUSD": 0.1, "XAGUSD": 0.001}
 ALIASES = {
-    "US TECH 100": "USTEC",
-    "US100": "USTEC",
-    "NAS100": "USTEC",
-    "US TECH": "USTEC",
-    "US500": "SPX500",
-    "GOLD": "XAUUSD",
-    "SILVER": "XAGUSD"
+    "US TECH 100": "USTEC", "US100": "USTEC", "NAS100": "USTEC", "US TECH": "USTEC",
+    "US500": "SPX500", "GOLD": "XAUUSD", "SILVER": "XAGUSD",
 }
-PAIR_RE = re.compile(r"\b(US\s*Tech\s*100|US\s*100|USTEC|NAS100|US30|SPX500|XAUUSD|XAGUSD|BTCUSD|ETHUSD|[A-Z]{3,5}USD|[A-Z]{6})\b", re.I)
+PAIR_RE = re.compile(
+    r"\b(US\s*Tech\s*100|US\s*100|USTEC|NAS100|US30|SPX500|GOLD|SILVER|XAUUSD|XAGUSD|"
+    r"BTCUSD|ETHUSD|[A-Z]{3,5}USD|[A-Z]{6})\b", re.I)
+DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
+def resolve_name(cand, names):
+    cand = cand.upper()
+    cand = ALIASES.get(cand, ALIASES.get(cand.replace(" ", ""), cand))
+    if cand in names:
+        return cand
+    for n in names:
+        if n.upper().startswith(cand):
+            return n
+    return None
+
+def date_range(low, now):
+    if "last week" in low or "this week" in low:
+        monday = now - timedelta(days=now.weekday())
+        if "last week" in low:
+            monday -= timedelta(days=7)
+        friday = monday + timedelta(days=4)
+        d2 = friday if ("last week" in low or now.weekday() >= 5) else now
+        return monday, d2
+    if "yesterday" in low:
+        d = now - timedelta(days=1)
+        return d, d
+    if "today" in low:
+        return now, now
+    for i, dn in enumerate(DAYS):
+        if dn in low:
+            back = (now.weekday() - i) % 7 or 7
+            d = now - timedelta(days=back)
+            return d, d
+    return None
 
 def quick_plan(text, names):
     if "?" not in text:
@@ -400,52 +501,22 @@ def quick_plan(text, names):
             break
     if not metric:
         return None
-
     inst = None
     for m in PAIR_RE.finditer(text.upper()):
-        cand = m.group(1).upper()
-        if cand in ALIASES:
-            cand = ALIASES[cand]
-        elif cand.replace(" ", "") in ALIASES:
-            cand = ALIASES[cand.replace(" ", "")]
-
-        if cand in names:
-            inst = cand
-            break
-
-        for n in names:
-            if n.upper().startswith(cand):
-                inst = n
-                break
+        inst = resolve_name(m.group(1), names)
         if inst:
             break
-
     if not inst:
         return None
-
-    now = datetime.now(TZ)
-    low = text.lower()
-    if "today" in low:
-        d1 = d2 = now
-    elif "yesterday" in low:
-        d1 = d2 = now - timedelta(days=1)
-    elif "this week" in low or "last week" in low:
-        days = now.weekday() + 1
-        monday = now - timedelta(days=days - 1)
-        if "last week" in low:
-            monday -= timedelta(days=7)
-        friday = monday + timedelta(days=4)
-        d1 = monday
-        d2 = now if now.weekday() < 5 else friday
-    else:
+    rng = date_range(text.lower(), datetime.now(TZ))
+    if not rng:
         return None
-
+    d1, d2 = rng
     pip = PIP_SIZES.get(inst)
     if not pip and inst.endswith("JPY"):
         pip = 0.01
     elif not pip and len(inst) >= 6 and inst[:6].isalpha():
         pip = 0.0001
-
     return {"price": True, "instrument": inst,
             "from": d1.strftime("%Y-%m-%d"), "to": d2.strftime("%Y-%m-%d"),
             "metric": metric, "pip_size": pip}
@@ -458,19 +529,17 @@ def exness_answer(question):
     except Exception as e:
         print("instruments error:", e)
         names = []
-
     plan = None
     try:
         plan = quick_plan(question, names)
     except Exception:
         plan = None
-
     if plan is None:
         now = datetime.now(TZ)
         sysmsg = (PLAN_SYSTEM.replace("{date}", now.strftime("%Y-%m-%d"))
                   .replace("{weekday}", now.strftime("%A"))
                   .replace("{list}", ", ".join(names[:400]) or "unknown"))
-        out = ai(sysmsg, [], question, None, 0, False)
+        out = ai(sysmsg, [], question, None, 0, False, 300)
         m = re.search(r"\{.*\}", out or "", re.S)
         if not m:
             return None
@@ -478,7 +547,6 @@ def exness_answer(question):
             plan = json.loads(m.group(0))
         except Exception:
             return None
-
     if not plan.get("price"):
         return None
     inst = plan.get("instrument")
@@ -495,7 +563,7 @@ def exness_answer(question):
         return None
     end_excl = (d2 + timedelta(days=1)).strftime("%Y-%m-%d")
     try:
-        c = parse_candles(get_candles(inst, d1.strftime("%Y-%m-%d"), end_excl))
+        c = cached_candles(inst, d1.strftime("%Y-%m-%d"), end_excl)
     except Exception as e:
         print("candles error:", e)
         return None
@@ -523,18 +591,15 @@ PRICE_HINT = re.compile(
     r"gold|xau|xag|eur|usd|gbp|jpy|chf|aud|nzd|cad|"
     r"btc|eth|oil|nas|us30|ustec|spx|dxy)\b", re.I)
 
-def looks_like_price_question(t):
-    return bool(PRICE_HINT.search(t)) and "?" in t
-
 def answer_question(text):
-    if looks_like_price_question(text):
+    if PRICE_HINT.search(text) and "?" in text:
         try:
             a = exness_answer(text)
             if a:
                 return a
         except Exception as e:
             print("exness error:", e)
-    return ai(SYSTEM, [], text, None, 0)
+    return ai(SYSTEM, [], text, None, 0, SEARCH_USERBOT, 800)
 
 def exness_test(instr):
     lines = []
@@ -544,9 +609,11 @@ def exness_test(instr):
         lines.append(f"Instruments: {len(names)} e.g. {', '.join(names[:8])}")
         d2 = (datetime.now(TZ) + timedelta(days=1)).strftime("%Y-%m-%d")
         d1 = (datetime.now(TZ) - timedelta(days=7)).strftime("%Y-%m-%d")
+        t0 = time.time()
         data = get_candles(instr, d1, d2)
+        ms = int((time.time() - t0) * 1000)
         c = parse_candles(data)
-        lines.append(f"{instr} candles parsed: {len(c)}")
+        lines.append(f"{instr} candles parsed: {len(c)} ({ms} ms)")
         for x in c[-5:]:
             lines.append(f"{x[0]} O{fmt(x[1])} H{fmt(x[2])} L{fmt(x[3])} C{fmt(x[4])}")
         if not c:
@@ -554,6 +621,28 @@ def exness_test(instr):
     except Exception as e:
         lines.append("Error: " + str(e)[:400])
     return "\n".join(lines)
+
+def warm_loop():
+    while True:
+        try:
+            if EXN_KEY and EXN_PRIV and EXN_ACC:
+                if time.time() - _gateway_at > 1800:
+                    get_gateway(True)
+                names = get_instruments(time.time() - _instr_at > 1800)
+                now = datetime.now(TZ)
+                for w in WARM:
+                    inst = resolve_name(w, names)
+                    if not inst:
+                        continue
+                    for kind in ("today", "this week", "last week"):
+                        d1, d2 = date_range(kind, now)
+                        cached_candles(inst, d1.strftime("%Y-%m-%d"),
+                                       (d2 + timedelta(days=1)).strftime("%Y-%m-%d"), True)
+            S.get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1",
+                  headers={"x-goog-api-key": GEMINI_KEY}, timeout=10)
+        except Exception as e:
+            print("warm error:", e)
+        time.sleep(WARM_EVERY)
 
 # ---------------- keep-alive web server ----------------
 
@@ -622,12 +711,42 @@ def trim(hist):
         hist = hist[1:]
     return hist
 
+# ---------------- admin check for groups (cached) ----------------
+
+_admins = {}
+async def admin_ids(cl, chat):
+    key = (id(cl), chat.id)
+    ent = _admins.get(key)
+    if ent and time.time() - ent[0] < 600:
+        return ent[1]
+    ids = set()
+    ok = False
+    try:
+        async for u in cl.iter_participants(chat, filter=ChannelParticipantsAdmins):
+            ids.add(u.id)
+        ok = True
+    except Exception as e:
+        print("admins error:", e)
+    if ok:
+        _admins[key] = (time.time(), ids)
+        return ids
+    return ent[1] if ent else set()
+
+async def sender_ok(cl, event, chat):
+    fwd = event.message.fwd_from
+    if fwd and getattr(fwd, "channel_post", None):
+        return True
+    sid = event.sender_id
+    if sid is None or sid == chat.id:
+        return True
+    return sid in await admin_ids(cl, chat)
+
 # ---------------- userbot factory (one per account) ----------------
 
 loaders = []
 
 def make_userbot(cl, label):
-    st = {"routes": [], "mode": "auto", "start": 17, "end": 24, "comment": []}
+    st = {"routes": [], "mode": "auto", "start": 17, "end": 24, "groups": []}
     if label == "1" and _env_target:
         st["routes"] = [{"watch": w, "target": _env_target} for w in _env_watch]
     holder = {"cfg": None}
@@ -642,14 +761,11 @@ def make_userbot(cl, label):
         return now.weekday() == 6 and st["start"] <= now.hour < st["end"]
 
     def status_text():
-        if st["routes"]:
-            routes = "\n".join(f"{i}. {r['watch']} -> {r['target']}"
-                               for i, r in enumerate(st["routes"], 1))
-        else:
-            routes = "none"
+        routes = ("\n".join(f"{i}. {r['watch']} -> {r['target']}"
+                            for i, r in enumerate(st["routes"], 1)) if st["routes"] else "none")
         return (f"Account {label}\n"
                 f"Routes (watching -> target):\n{routes}\n"
-                f"First-comment groups: {', '.join(st['comment']) or 'none'}\n"
+                f"Groups (reply inside, admin questions): {', '.join(st['groups']) or 'none'}\n"
                 f"Mode: {st['mode']} (auto = Sunday {st['start']}:00-{st['end']}:00)\n"
                 f"Answering now: {'YES' if is_active() else 'NO'}")
 
@@ -666,9 +782,11 @@ def make_userbot(cl, label):
         elif data.get("target"):
             st["routes"] = [{"watch": norm(a), "target": norm(data["target"])}
                             for a in data.get("allowed", [])]
-        for k in ("mode", "start", "end", "comment"):
+        for k in ("mode", "start", "end", "groups"):
             if k in data:
                 st[k] = data[k]
+        if not st["groups"] and data.get("comment"):
+            st["groups"] = list(data["comment"])
         holder["cfg"] = m
 
     async def save():
@@ -720,19 +838,26 @@ def make_userbot(cl, label):
                     st["routes"] = keep
                     await save()
                     msg = (f"Removed: {', '.join(gone)}" if gone else "Not found") + "\n\n" + status_text()
-            elif c == "/comment":
-                if not arg:
-                    msg = "Use: /comment groupname   (or /comment off)"
-                elif arg.lower() == "off":
-                    st["comment"] = []
-                    await save()
-                    msg = "First-comment mode off.\n\n" + status_text()
+            elif c == "/addgroup":
+                names = [norm(x) for x in arg.split(",") if x.strip()]
+                if not names:
+                    msg = "Use: /addgroup groupname"
                 else:
-                    n = norm(arg)
-                    if n not in st["comment"]:
-                        st["comment"].append(n)
+                    for n in names:
+                        if n not in st["groups"]:
+                            st["groups"].append(n)
                     await save()
-                    msg = f"Will comment first in: {n}\n\n" + status_text()
+                    msg = f"Group added: {', '.join(names)}\n\n" + status_text()
+            elif c == "/removegroup":
+                n = norm(arg)
+                if not n:
+                    msg = "Use: /removegroup groupname"
+                else:
+                    keep = [g for g in st["groups"] if not (g == n or n in g)]
+                    removed = len(st["groups"]) - len(keep)
+                    st["groups"] = keep
+                    await save()
+                    msg = ("Group removed." if removed else "Group not found.") + "\n\n" + status_text()
             elif c == "/clear":
                 st["routes"] = []
                 await save()
@@ -762,9 +887,8 @@ def make_userbot(cl, label):
             elif c == "/list":
                 msg = status_text()
             else:
-                msg = ("Commands: /add watching, target | /remove watching | /comment group | "
-                       "/comment off | /clear | /run | /close | /auto | /hours 17 24 | "
-                       "/ai | /exness USTEC | /list")
+                msg = ("Commands: /add watching, target | /remove watching | /clear | /run | /close | "
+                       "/auto | /hours 17 24 | /exness USTEC | /list | /addgroup name | /removegroup name")
         except Exception as e:
             msg = f"Error: {e}"
         await cl.send_message("me", msg[:4000])
@@ -777,34 +901,27 @@ def make_userbot(cl, label):
             return
         chat = await event.get_chat()
         name = ((getattr(chat, "title", "") or "") + " " + (getattr(chat, "username", "") or "")).lower()
-
-        fwd = event.message.fwd_from
-        is_post_copy = bool(event.is_group and fwd and getattr(fwd, "channel_post", None))
-        reply_here = is_post_copy and any(c in name for c in st["comment"])
-
+        in_group = bool(event.is_group and st["groups"] and any(g in name for g in st["groups"]))
         targets = []
         for r in st["routes"]:
             if r["watch"] in name and r["target"] not in targets:
                 targets.append(r["target"])
-        if not reply_here and not targets:
+        if not in_group and not targets:
             return
+        if in_group and not await sender_ok(cl, event, chat):
+            in_group = False
+            if not targets:
+                return
 
         text = event.raw_text or ""
         img = await get_image(event)
-
         if img[0]:
-            extract_prompt = (
-                "Extract any trading, price, or math question from this image. "
-                "Output ONLY the exact question text. If there is no question, output exactly: NO_QUESTION."
-            )
-            extracted = await asyncio.to_thread(
-                ai, "You extract text from images.", [], extract_prompt, img, 0, False)
-
-            if extracted and "NO_QUESTION" not in extracted:
-                text = (text + "\n" + extracted).strip()
+            ex = await asyncio.to_thread(ai, "You extract text from images.", [], EXTRACT,
+                                         img, 0, False, 300)
+            if ex and "NO_QUESTION" not in ex:
+                text = (text + "\n" + ex).strip()
             elif not text:
                 return
-
         if "?" not in text:
             return
 
@@ -812,16 +929,15 @@ def make_userbot(cl, label):
         if not answer:
             return
 
-        if reply_here:
-            try:
-                await event.reply(answer[:4000])
-            except Exception as e:
-                print("comment error:", e)
+        jobs = []
+        if in_group:
+            jobs.append(event.reply(answer[:4000]))
         for g in targets:
-            try:
-                await cl.send_message(g, answer[:4000])
-            except Exception as e:
-                print("send error:", e)
+            jobs.append(cl.send_message(g, answer[:4000]))
+        res = await asyncio.gather(*jobs, return_exceptions=True)
+        for r in res:
+            if isinstance(r, Exception):
+                print("send error:", r)
 
 make_userbot(client, "1")
 if client2:
@@ -850,7 +966,7 @@ async def vincey(event):
     prompt = t or "Look at this image and react to it."
     hist = memory.get(cid, [])
     async with bot_client.action(event.chat_id, "typing"):
-        answer, links = await asyncio.to_thread(ai_full, VINCEY_SYSTEM, hist, prompt, img, 0.9)
+        answer, links = await asyncio.to_thread(ai_full, VINCEY_SYSTEM, hist, prompt, img, 0.9, True, 800)
     if not answer:
         await event.reply("wait a minute")
         return
@@ -865,7 +981,7 @@ async def vincey(event):
     if t and not img[0] and WANT_IMG.search(t):
         term = await asyncio.to_thread(
             ai, "Reply with ONLY the 1 to 4 word subject to find a picture of. No other words.",
-            [], t, None, 0, False)
+            [], t, None, 0, False, 60)
         found = await asyncio.to_thread(wiki_image, (term or t).strip()[:80])
         if found:
             data, title, page = found
@@ -892,6 +1008,7 @@ async def main():
             print("load error:", e)
     await load_memory()
     asyncio.create_task(memory_saver())
+    threading.Thread(target=warm_loop, daemon=True).start()
     if ok2:
         await asyncio.gather(client.run_until_disconnected(),
                              client2.run_until_disconnected())
