@@ -1,6 +1,6 @@
 import os, io, re, json, time, base64, hashlib, asyncio, threading, requests
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode, quote
 from zoneinfo import ZoneInfo
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -10,7 +10,7 @@ loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
 loop.set_default_executor(ThreadPoolExecutor(max_workers=32))
 
-from telethon import TelegramClient, events
+from telethon import TelegramClient, events, functions
 from telethon.sessions import StringSession
 from telethon.tl.types import ChannelParticipantsAdmins
 from cryptography.hazmat.primitives import serialization
@@ -25,7 +25,7 @@ BOT_SESSION = os.environ.get("BOT_SESSION_STRING", "")
 GEMINI_KEY = os.environ["GEMINI_API_KEY"].strip()
 GROQ_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
-MODEL2 = os.environ.get("GEMINI_MODEL_2", "gemini-2.5-flash-lite").strip()
+MODEL2 = os.environ.get("GEMINI_MODEL_2", "gemini-3.1-flash-lite").strip()
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
 SYSTEM = os.environ.get("SYSTEM_PROMPT", "Answer briefly. If unsure, give your best guess.")
 TZ = ZoneInfo(os.environ.get("TIMEZONE", "Africa/Addis_Ababa"))
@@ -33,11 +33,11 @@ EXN_KEY = os.environ.get("EXN_API_KEY", "").strip()
 EXN_PRIV = os.environ.get("EXN_PRIVATE_KEY", "").strip()
 EXN_ACC = os.environ.get("EXN_ACCOUNT_ID", "").strip()
 EXN_HOST = os.environ.get("EXN_HOST", "https://api.exness.com").strip()
-HEDGE = float(os.environ.get("HEDGE_SECONDS", "2.5"))
+HEDGE = float(os.environ.get("HEDGE_SECONDS", "0"))
 GEM_TIMEOUT = float(os.environ.get("GEMINI_TIMEOUT", "15"))
 SEARCH_USERBOT = os.environ.get("SEARCH_USERBOT", "0").strip() == "1"
-WARM = [x.strip().upper() for x in os.environ.get("WARM", "USTEC,XAUUSD").split(",") if x.strip()]
-WARM_EVERY = int(os.environ.get("WARM_EVERY", "30"))
+TABLE_EVERY = int(os.environ.get("TABLE_EVERY", "30"))
+TABLE_MAX_AGE = int(os.environ.get("TABLE_MAX_AGE", "180"))
 CACHE_TTL = 45
 MAX_MEM = 100
 UA = {"User-Agent": "VinceyBot/1.0 (telegram bot)"}
@@ -239,7 +239,8 @@ def ai(system, history, text, img=None, temp=0, search=True, tokens=800):
 def ai_test():
     sysm = "Reply with the single word OK."
     lines = [f"Gemini: {MODEL} | backup: {MODEL2}",
-             f"Groq: key {'set' if GROQ_KEY else 'MISSING'}, model {GROQ_MODEL}"]
+             f"Groq: key {'set' if GROQ_KEY else 'MISSING'}, model {GROQ_MODEL}",
+             f"Hedge: {HEDGE}s"]
     tests = (("Gemini", "gemini", lambda: gem(MODEL, sysm, [], "ping", None, 0, False, 200)),
              ("Gemini backup", "gemini", lambda: gem(MODEL2, sysm, [], "ping", None, 0, False, 200)),
              ("Groq", "groq", lambda: groq(sysm, [], "ping", None, 0)))
@@ -392,6 +393,12 @@ def _ts(v):
     except ValueError:
         return 0.0
 
+def cdate(t):
+    v = _ts(t)
+    if v > 1e11:
+        v /= 1000.0
+    return datetime.fromtimestamp(v, timezone.utc).date()
+
 def parse_candles(data):
     arr = None
     if isinstance(data, list):
@@ -440,6 +447,9 @@ def cached_candles(inst, d1, end_excl, force=False):
 def fmt(x):
     return f"{x:.5f}".rstrip("0").rstrip(".")
 
+def kn(s):
+    return s.replace("/", "").replace(" ", "").upper()
+
 VALID_METRICS = {"low", "high", "open", "close", "range", "move"}
 
 METRIC_WORDS = [
@@ -462,13 +472,24 @@ PAIR_RE = re.compile(
 DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 
 def resolve_name(cand, names):
-    cand = cand.upper()
-    cand = ALIASES.get(cand, ALIASES.get(cand.replace(" ", ""), cand))
-    if cand in names:
-        return cand
+    c = kn(ALIASES.get(cand.upper(), cand))
     for n in names:
-        if n.upper().startswith(cand):
+        if kn(n) == c:
             return n
+    for n in names:
+        if kn(n).startswith(c):
+            return n
+    return None
+
+def resolve_any(cands, names):
+    for c in cands:
+        for n in names:
+            if kn(n) == kn(c):
+                return n
+    for c in cands:
+        r = resolve_name(c, names)
+        if r:
+            return r
     return None
 
 def date_range(low, now):
@@ -586,13 +607,118 @@ def exness_answer(question):
     diff = abs(o - cl)
     return str(round(diff / pip)) if pip else fmt(diff)
 
-PRICE_HINT = re.compile(
-    r"\b(price|high|low|open|close|range|pip|pips|move|moved|candle|"
-    r"gold|xau|xag|eur|usd|gbp|jpy|chf|aud|nzd|cad|"
-    r"btc|eth|oil|nas|us30|ustec|spx|dxy)\b", re.I)
+# ---------------- the READY table (saved weekly highs and lows) ----------------
+
+READY = [
+    ("BTC", ["BTCUSD", "BTC"], re.compile(r"\b(btc|bitcoin)\b|btc\s*/?\s*usd", re.I)),
+    ("ETH", ["ETHUSD", "ETH"], re.compile(r"\b(eth|ethereum)\b|eth\s*/?\s*usd", re.I)),
+    ("XAUUSD", ["XAUUSD"], re.compile(r"\b(xau|gold)\b|xau\s*/?\s*usd", re.I)),
+    ("XAGUSD", ["XAGUSD"], re.compile(r"\b(xag|silver)\b|xag\s*/?\s*usd", re.I)),
+    ("USOIL", ["USOIL"], re.compile(r"\b(usoil|crude|wti|oil)\b", re.I)),
+    ("USDJPY", ["USDJPY"], re.compile(r"usd\s*/?\s*jpy|\bjpy\b|\byen\b", re.I)),
+    ("EURUSD", ["EURUSD"], re.compile(r"eur\s*/?\s*usd|\beuro\b", re.I)),
+    ("USTEC", ["USTEC"], re.compile(r"ustec|us\s*tech|nas(daq)?\s*-?\s*100|\bus\s*100\b|\bndx\b", re.I)),
+]
+TABLE = {"at": 0, "data": {}, "names": {}}
+
+def agg(rows):
+    if not rows:
+        return None
+    return {"hi": max(r[2] for r in rows), "lo": min(r[3] for r in rows),
+            "open": rows[0][1], "close": rows[-1][4]}
+
+def build_table():
+    names = get_instruments(time.time() - _instr_at > 1800)
+    today = datetime.now(timezone.utc).date()
+    monday = today - timedelta(days=today.weekday())
+    prev = monday - timedelta(days=7)
+    one = timedelta(days=1)
+    start = prev.strftime("%Y-%m-%d")
+    end = (today + one).strftime("%Y-%m-%d")
+    data, rn, bad = {}, {}, []
+    for label, cands, _ in READY:
+        inst = resolve_any(cands, names)
+        if not inst:
+            bad.append(label)
+            continue
+        try:
+            rows = parse_candles(get_candles(inst, start, end))
+        except Exception as e:
+            bad.append(f"{label} ({str(e)[:60]})")
+            continue
+        by = [(cdate(r[0]), r) for r in rows]
+        def pick(a, b):
+            return agg([r for d, r in by if a <= d < b])
+        data[label] = {
+            "this_week": pick(monday, today + one),
+            "last_week": pick(prev, monday),
+            "today": pick(today, today + one),
+            "yesterday": pick(today - one, today),
+        }
+        rn[label] = inst
+    TABLE["data"], TABLE["names"], TABLE["at"] = data, rn, time.time()
+    return bad
+
+def ready_text(bad):
+    lines = [f"READY {datetime.now(TZ).strftime('%a %H:%M:%S')} (Exness bid, daily candles)"]
+    for label, _, _ in READY:
+        d = TABLE["data"].get(label)
+        if not d:
+            continue
+        w, lw = d["this_week"], d["last_week"]
+        s = f"{TABLE['names'][label]}: "
+        s += f"this week H {fmt(w['hi'])} L {fmt(w['lo'])}" if w else "this week -"
+        if lw:
+            s += f" | last week H {fmt(lw['hi'])} L {fmt(lw['lo'])}"
+        lines.append(s)
+    if bad:
+        lines.append("Missing: " + ", ".join(bad))
+    return "\n".join(lines)
+
+def table_answer(text):
+    if not TABLE["data"] or time.time() - TABLE["at"] > TABLE_MAX_AGE:
+        return None
+    best = None
+    for rx, name in METRIC_WORDS[:4]:
+        m = rx.search(text)
+        if m and (best is None or m.start() < best[0]):
+            best = (m.start(), name)
+    if not best:
+        return None
+    low = text.lower()
+    if "last week" in low:
+        period = "last_week"
+    elif "this week" in low or "week" in low:
+        period = "this_week"
+    elif "yesterday" in low:
+        period = "yesterday"
+    elif "today" in low:
+        period = "today"
+    else:
+        return None
+    label = None
+    for lb, _, rx in READY:
+        if rx.search(text):
+            label = lb
+            break
+    if not label or label not in TABLE["data"]:
+        return None
+    a = TABLE["data"][label].get(period)
+    if not a:
+        return None
+    key = {"low": "lo", "high": "hi", "open": "open", "close": "close"}[best[1]]
+    return fmt(a[key])
 
 def answer_question(text):
-    if PRICE_HINT.search(text) and "?" in text:
+    try:
+        a = table_answer(text)
+        if a:
+            return a
+    except Exception as e:
+        print("table answer error:", e)
+    if re.search(r"\b(price|high|low|open|close|range|pip|pips|move|moved|candle|"
+                 r"gold|xau|xag|eur|usd|gbp|jpy|chf|aud|nzd|cad|btc|eth|oil|nas|"
+                 r"us30|ustec|spx|dxy)\b", text, re.I) and "?" in text:
         try:
             a = exness_answer(text)
             if a:
@@ -622,27 +748,21 @@ def exness_test(instr):
         lines.append("Error: " + str(e)[:400])
     return "\n".join(lines)
 
-def warm_loop():
+def table_loop():
     while True:
         try:
             if EXN_KEY and EXN_PRIV and EXN_ACC:
                 if time.time() - _gateway_at > 1800:
                     get_gateway(True)
-                names = get_instruments(time.time() - _instr_at > 1800)
-                now = datetime.now(TZ)
-                for w in WARM:
-                    inst = resolve_name(w, names)
-                    if not inst:
-                        continue
-                    for kind in ("today", "this week", "last week"):
-                        d1, d2 = date_range(kind, now)
-                        cached_candles(inst, d1.strftime("%Y-%m-%d"),
-                                       (d2 + timedelta(days=1)).strftime("%Y-%m-%d"), True)
+                build_table()
             S.get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1",
                   headers={"x-goog-api-key": GEMINI_KEY}, timeout=10)
+            if GROQ_KEY:
+                S.get("https://api.groq.com/openai/v1/models",
+                      headers={"Authorization": "Bearer " + GROQ_KEY}, timeout=10)
         except Exception as e:
-            print("warm error:", e)
-        time.sleep(WARM_EVERY)
+            print("table loop error:", e)
+        time.sleep(TABLE_EVERY)
 
 # ---------------- keep-alive web server ----------------
 
@@ -711,6 +831,26 @@ def trim(hist):
         hist = hist[1:]
     return hist
 
+# ---------------- Telegram data center and speed check ----------------
+
+async def dc_report(cl, label):
+    try:
+        near = await cl(functions.help.GetNearestDcRequest())
+        ts = []
+        for _ in range(15):
+            t = time.perf_counter()
+            await cl(functions.help.GetNearestDcRequest())
+            ts.append((time.perf_counter() - t) * 1000)
+            await asyncio.sleep(0.05)
+        ts.sort()
+        p50 = ts[len(ts) // 2]
+        p95 = ts[min(len(ts) - 1, int(len(ts) * 0.95))]
+        return (f"Account {label}: account DC{near.this_dc}, nearest DC{near.nearest_dc} "
+                f"({near.country}).\nRound trip to Telegram from this server: "
+                f"median {p50:.0f} ms, slowest {p95:.0f} ms")
+    except Exception as e:
+        return f"Account {label}: DC check error: {str(e)[:200]}"
+
 # ---------------- admin check for groups (cached) ----------------
 
 _admins = {}
@@ -733,9 +873,6 @@ async def admin_ids(cl, chat):
     return ent[1] if ent else set()
 
 async def sender_ok(cl, event, chat):
-    fwd = event.message.fwd_from
-    if fwd and getattr(fwd, "channel_post", None):
-        return True
     sid = event.sender_id
     if sid is None or sid == chat.id:
         return True
@@ -750,6 +887,7 @@ def make_userbot(cl, label):
     if label == "1" and _env_target:
         st["routes"] = [{"watch": w, "target": _env_target} for w in _env_watch]
     holder = {"cfg": None}
+    seen = set()
 
     def is_active():
         m = st["mode"]
@@ -765,7 +903,7 @@ def make_userbot(cl, label):
                             for i, r in enumerate(st["routes"], 1)) if st["routes"] else "none")
         return (f"Account {label}\n"
                 f"Routes (watching -> target):\n{routes}\n"
-                f"Groups (reply inside, admin questions): {', '.join(st['groups']) or 'none'}\n"
+                f"Groups (comment first, admin questions): {', '.join(st['groups']) or 'none'}\n"
                 f"Mode: {st['mode']} (auto = Sunday {st['start']}:00-{st['end']}:00)\n"
                 f"Answering now: {'YES' if is_active() else 'NO'}")
 
@@ -841,7 +979,7 @@ def make_userbot(cl, label):
             elif c == "/addgroup":
                 names = [norm(x) for x in arg.split(",") if x.strip()]
                 if not names:
-                    msg = "Use: /addgroup groupname"
+                    msg = "Use: /addgroup name   (a channel or its discussion group)"
                 else:
                     for n in names:
                         if n not in st["groups"]:
@@ -851,7 +989,7 @@ def make_userbot(cl, label):
             elif c == "/removegroup":
                 n = norm(arg)
                 if not n:
-                    msg = "Use: /removegroup groupname"
+                    msg = "Use: /removegroup name"
                 else:
                     keep = [g for g in st["groups"] if not (g == n or n in g)]
                     removed = len(st["groups"]) - len(keep)
@@ -880,6 +1018,11 @@ def make_userbot(cl, label):
                 st["start"], st["end"] = a, b
                 await save()
                 msg = f"Sunday window: {a}:00-{b}:00\n\n" + status_text()
+            elif c == "/ready":
+                bad = await asyncio.to_thread(build_table)
+                msg = ready_text(bad)
+            elif c == "/dc":
+                msg = await dc_report(cl, label)
             elif c == "/ai":
                 msg = await asyncio.to_thread(ai_test)
             elif c == "/exness":
@@ -888,56 +1031,107 @@ def make_userbot(cl, label):
                 msg = status_text()
             else:
                 msg = ("Commands: /add watching, target | /remove watching | /clear | /run | /close | "
-                       "/auto | /hours 17 24 | /exness USTEC | /list | /addgroup name | /removegroup name")
+                       "/auto | /hours 17 24 | /exness USTEC | /list | /addgroup name | "
+                       "/removegroup name | /ready | /dc | /ai")
         except Exception as e:
             msg = f"Error: {e}"
         await cl.send_message("me", msg[:4000])
 
     @cl.on(events.NewMessage(incoming=True))
     async def handler(event):
+        t0 = time.time()
         if not is_active():
             return
         if not (event.is_channel or event.is_group):
             return
-        chat = await event.get_chat()
+        lag = t0 - event.message.date.timestamp()
+        chat = event.chat or await event.get_chat()
         name = ((getattr(chat, "title", "") or "") + " " + (getattr(chat, "username", "") or "")).lower()
-        in_group = bool(event.is_group and st["groups"] and any(g in name for g in st["groups"]))
+        is_post = bool(event.is_channel and not event.is_group)
+        fwd = event.message.fwd_from
+        copy_of = None
+        if event.is_group and fwd and getattr(fwd, "channel_post", None):
+            copy_of = (getattr(getattr(fwd, "from_id", None), "channel_id", None), fwd.channel_post)
+        key = (chat.id, event.id) if is_post else copy_of
+        human_group = bool(event.is_group and copy_of is None)
+
+        do_comment = bool(st["groups"] and any(g in name for g in st["groups"]))
         targets = []
         for r in st["routes"]:
             if r["watch"] in name and r["target"] not in targets:
                 targets.append(r["target"])
-        if not in_group and not targets:
+        do_targets = bool(targets)
+        if not do_comment and not do_targets:
             return
-        if in_group and not await sender_ok(cl, event, chat):
-            in_group = False
-            if not targets:
+        if human_group and do_comment and not await sender_ok(cl, event, chat):
+            do_comment = False
+            if not do_targets:
                 return
+
+        marks = []
+        if key is not None:
+            if len(seen) > 4000:
+                seen.clear()
+            if do_comment:
+                if (key, "c") in seen:
+                    do_comment = False
+                else:
+                    seen.add((key, "c"))
+                    marks.append((key, "c"))
+            if do_targets:
+                if (key, "t") in seen:
+                    do_targets = False
+                else:
+                    seen.add((key, "t"))
+                    marks.append((key, "t"))
+        if not do_comment and not do_targets:
+            return
+
+        def release():
+            for m in marks:
+                seen.discard(m)
 
         text = event.raw_text or ""
         img = await get_image(event)
+        q = text
         if img[0]:
             ex = await asyncio.to_thread(ai, "You extract text from images.", [], EXTRACT,
                                          img, 0, False, 300)
             if ex and "NO_QUESTION" not in ex:
-                text = (text + "\n" + ex).strip()
-            elif not text:
+                q = ex.strip()
+            elif "?" not in text:
+                release()
                 return
-        if "?" not in text:
+        if "?" not in q:
+            release()
             return
 
-        answer = await asyncio.to_thread(answer_question, text)
+        answer = await asyncio.to_thread(answer_question, q)
         if not answer:
+            release()
             return
 
         jobs = []
-        if in_group:
-            jobs.append(event.reply(answer[:4000]))
-        for g in targets:
-            jobs.append(cl.send_message(g, answer[:4000]))
+        if do_comment:
+            if is_post:
+                jobs.append(cl.send_message(chat, answer[:4000], comment_to=event.id))
+            else:
+                jobs.append(event.reply(answer[:4000]))
+        if do_targets:
+            for g in targets:
+                jobs.append(cl.send_message(g, answer[:4000]))
         res = await asyncio.gather(*jobs, return_exceptions=True)
-        for r in res:
+        if do_comment and isinstance(res[0], Exception):
+            print("comment error:", res[0])
+            if key is not None:
+                seen.discard((key, "c"))
+        for r in res[1 if do_comment else 0:]:
             if isinstance(r, Exception):
                 print("send error:", r)
+        ms = int((time.time() - t0) * 1000)
+        print(f"answered in {ms} ms, post age at start {lag:.1f}s: {answer[:40]}")
+        asyncio.create_task(cl.send_message(
+            "me", f"⏱ {name.strip()[:30]}: {ms} ms (post was {lag:.1f}s old when I saw it) -> {answer[:60]}"))
 
 make_userbot(client, "1")
 if client2:
@@ -1008,7 +1202,7 @@ async def main():
             print("load error:", e)
     await load_memory()
     asyncio.create_task(memory_saver())
-    threading.Thread(target=warm_loop, daemon=True).start()
+    threading.Thread(target=table_loop, daemon=True).start()
     if ok2:
         await asyncio.gather(client.run_until_disconnected(),
                              client2.run_until_disconnected())
