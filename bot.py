@@ -35,6 +35,8 @@ EXN_HOST = os.environ.get("EXN_HOST", "https://api.exness.com").strip()
 HEDGE = float(os.environ.get("HEDGE_SECONDS", "0"))
 GEM_TIMEOUT = float(os.environ.get("GEMINI_TIMEOUT", "15"))
 SEARCH_USERBOT = os.environ.get("SEARCH_USERBOT", "0").strip() == "1"
+PLAN_AI = os.environ.get("PLAN_AI", "0").strip() == "1"
+WHY_WAIT = float(os.environ.get("WHY_WAIT", "2.5"))
 TABLE_EVERY = int(os.environ.get("TABLE_EVERY", "30"))
 TABLE_MAX_AGE = int(os.environ.get("TABLE_MAX_AGE", "180"))
 CACHE_TTL = 45
@@ -509,6 +511,8 @@ def exness_answer(question):
         plan = quick_plan(question, names)
     except Exception:
         plan = None
+    if plan is None and not PLAN_AI:
+        return None
     if plan is None:
         now = datetime.now(TZ)
         sysmsg = (PLAN_SYSTEM.replace("{date}", now.strftime("%Y-%m-%d"))
@@ -802,7 +806,11 @@ def why_answer(text):
     if not (WHY_RE.search(text) and ASSET_RE.search(text) and MOVE_RE.search(text)):
         return None
     sysm = WHY_SYSTEM.replace("{date}", datetime.now(TZ).strftime("%Y-%m-%d"))
-    r = gem(MODEL, sysm, [], text, None, 0, True, 250)
+    f = POOL.submit(gem, MODEL, sysm, [], text, None, 0, True, 250)
+    try:
+        r = f.result(timeout=WHY_WAIT)
+    except Exception:
+        r = None
     return r[0] if r else None
 
 def answer_question(text):
@@ -1240,5 +1248,3 @@ async def main():
         await client.run_until_disconnected()
 
 loop.run_until_complete(main())
-
- 
