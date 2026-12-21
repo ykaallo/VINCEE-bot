@@ -725,7 +725,7 @@ def answer_question(text):
                 return a
         except Exception as e:
             print("exness error:", e)
-    return ai(SYSTEM, [], text, None, 0, SEARCH_USERBOT, 120)
+    return ai(SYSTEM, [], text, None, 0, SEARCH_USERBOT, 800)
 
 def exness_test(instr):
     lines = []
