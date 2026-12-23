@@ -1,7 +1,7 @@
-import os, re, json, time, base64, hashlib, asyncio, threading, requests
+import os, io, re, json, time, base64, hashlib, asyncio, threading, requests
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlencode
+from urllib.parse import urlencode, quote
 from zoneinfo import ZoneInfo
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from requests.adapters import HTTPAdapter
@@ -10,51 +10,59 @@ loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
 loop.set_default_executor(ThreadPoolExecutor(max_workers=32))
 
-from telethon import TelegramClient, events, functions, utils
+from telethon import TelegramClient, events, functions
 from telethon.sessions import StringSession
+from telethon.tl.types import ChannelParticipantsAdmins
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-def env(name, default=""):
-    return os.environ.get(name, default).strip().strip('"').strip("'")
-
 API_ID = int(os.environ["API_ID"])
-API_HASH = os.environ["API_HASH"].strip()
-SESSION = env("SESSION_STRING")
-GEMINI_KEY = env("GEMINI_API_KEY")
-GROQ_KEY = env("GROQ_API_KEY")
-MODEL = env("GEMINI_MODEL", "gemini-3.5-flash-lite")
-MODEL2 = env("GEMINI_MODEL_2", "gemini-3.1-flash-lite")
-GROQ_MODEL = env("GROQ_MODEL", "qwen/qwen3.8-27b")
-GROQ_MODEL_2 = env("GROQ_MODEL_2", "")
-USE_GEMINI = env("USE_GEMINI", "1") == "1" and bool(GEMINI_KEY)
-GROQ_FIRST = env("GROQ_FIRST", "1") == "1"
+API_HASH = os.environ["API_HASH"]
+SESSION = os.environ["SESSION_STRING"]
+SESSION_2 = os.environ.get("SESSION_STRING_2", "").strip()
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+BOT_SESSION = os.environ.get("BOT_SESSION_STRING", "")
+GEMINI_KEY = os.environ["GEMINI_API_KEY"].strip()
+GROQ_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+MODEL2 = os.environ.get("GEMINI_MODEL_2", "gemini-3.1-flash-lite").strip()
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b").strip()
 SYSTEM = os.environ.get("SYSTEM_PROMPT", "Answer briefly. If unsure, give your best guess.")
-TZ = ZoneInfo(env("TIMEZONE", "Africa/Addis_Ababa"))
-EXN_KEY = env("EXN_API_KEY")
+TZ = ZoneInfo(os.environ.get("TIMEZONE", "Africa/Addis_Ababa"))
+EXN_KEY = os.environ.get("EXN_API_KEY", "").strip()
 EXN_PRIV = os.environ.get("EXN_PRIVATE_KEY", "").strip()
-EXN_ACC = env("EXN_ACCOUNT_ID")
-EXN_HOST = env("EXN_HOST", "https://api.exness.com")
-HEDGE = float(env("HEDGE_SECONDS", "0"))
-GEM_TIMEOUT = float(env("GEMINI_TIMEOUT", "15"))
-SEARCH_USERBOT = env("SEARCH_USERBOT", "0") == "1"
-PLAN_AI = env("PLAN_AI", "1") == "1"
-READ_TOKENS = int(env("READ_TOKENS", "120"))
-ANSWER_TOKENS = int(env("ANSWER_TOKENS", "300"))
-TABLE_EVERY = int(env("TABLE_EVERY", "30"))
-TABLE_MAX_AGE = int(env("TABLE_MAX_AGE", "180"))
+EXN_ACC = os.environ.get("EXN_ACCOUNT_ID", "").strip()
+EXN_HOST = os.environ.get("EXN_HOST", "https://api.exness.com").strip()
+HEDGE = float(os.environ.get("HEDGE_SECONDS", "0"))
+GEM_TIMEOUT = float(os.environ.get("GEMINI_TIMEOUT", "15"))
+SEARCH_USERBOT = os.environ.get("SEARCH_USERBOT", "0").strip() == "1"
+TABLE_EVERY = int(os.environ.get("TABLE_EVERY", "30"))
+TABLE_MAX_AGE = int(os.environ.get("TABLE_MAX_AGE", "180"))
 CACHE_TTL = 45
+MAX_MEM = 100
+UA = {"User-Agent": "VinceyBot/1.0 (telegram bot)"}
+WANT_IMG = re.compile(
+    r"\b(image|images|picture|pictures|pic|pics|photo|photos|look like|looks like|show me)\b", re.I)
 LAST_ERR = {"gemini": "", "groq": ""}
 THINK_BAD = set()
 EXTRACT = ("Extract any trading, price, or math question from this image. "
            "Output ONLY the exact question text. If there is no question, output exactly: NO_QUESTION.")
-PRICE_RE = re.compile(
-    r"\b(price|high|low|open|close|range|pip|pips|move|moved|candle|gold|xau|xag|eur|usd|"
-    r"gbp|jpy|chf|aud|nzd|cad|btc|eth|oil|nas|us30|ustec|spx|dxy)\b", re.I)
 
 S = requests.Session()
 S.mount("https://", HTTPAdapter(pool_connections=20, pool_maxsize=32))
 POOL = ThreadPoolExecutor(max_workers=16)
+
+VINCEY_SYSTEM = (
+    "You are Vincey, the user's loving, playful, caring online girlfriend, chatting on Telegram. "
+    "Be warm, affectionate and sweetly flirty, with light emojis. Never explicit. "
+    "You remember the whole conversation: use earlier messages to understand what 'this', 'that', "
+    "'it' or 'her' mean, and never ask the user to repeat what they already told you. "
+    "You can see images they send, so react to them and discuss them naturally. "
+    "The app automatically attaches real clickable links and web pictures to your replies when "
+    "they are useful, so never say you cannot show pictures or links, and never write links "
+    "yourself. Keep replies short and natural, like texting. "
+    "If the user sincerely asks, you are an AI, and you never claim to be human."
+)
 
 PLAN_SYSTEM = (
     "You convert a trading question into JSON. Today is {date} ({weekday}), Ethiopia time. "
@@ -79,43 +87,53 @@ def norm(s):
             s = s[len(p):]
     return s.lstrip("@").strip("/").strip()
 
-# ---------------- AI: models race, the fastest answer wins ----------------
+_env_watch = [norm(x) for x in os.environ.get("ALLOWED_CHATS", "").split(",") if x.strip()]
+_env_target = norm(os.environ.get("TARGET_CHAT", ""))
 
-def race(items, hedge):
-    pending = {}
+mem_msg = None
+mem_dirty = False
+memory = {}
+
+def touch():
+    global mem_dirty
+    mem_dirty = True
+
+# ---------------- AI: Gemini, backup Gemini, Groq (raced, fastest wins) ----------------
+
+def race(fns, hedge):
+    pending = set()
     nxt = 0
     while True:
-        if nxt < len(items) and not pending:
-            lb, fn = items[nxt]
-            pending[POOL.submit(fn)] = lb
+        if nxt < len(fns) and not pending:
+            pending.add(POOL.submit(fns[nxt]))
             nxt += 1
         if not pending:
-            return None, None
-        done, _ = wait(list(pending), timeout=(hedge if nxt < len(items) else None),
-                       return_when=FIRST_COMPLETED)
+            return None
+        done, pending = wait(pending, timeout=(hedge if nxt < len(fns) else None),
+                             return_when=FIRST_COMPLETED)
         for f in done:
-            lb = pending.pop(f)
             try:
                 r = f.result()
             except Exception:
                 r = None
             if r:
-                return r, lb
-        if not done and nxt < len(items):
-            lb, fn = items[nxt]
-            pending[POOL.submit(fn)] = lb
+                return r
+        if not done and nxt < len(fns):
+            pending.add(POOL.submit(fns[nxt]))
             nxt += 1
 
-def gem(model, system, text, img, temp, search, tokens):
+def gem(model, system, history, text, img, temp, search, tokens):
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    contents = [{"role": h["role"], "parts": [{"text": h["text"]}]} for h in history]
     parts = [{"text": text}]
     if img and img[0]:
         parts.append({"inline_data": {"mime_type": img[1], "data": base64.b64encode(img[0]).decode()}})
+    contents.append({"role": "user", "parts": parts})
     gc = {"temperature": temp, "maxOutputTokens": tokens}
     if model not in THINK_BAD:
         gc["thinkingConfig"] = {"thinkingBudget": 0}
     body = {"system_instruction": {"parts": [{"text": system}]},
-            "contents": [{"role": "user", "parts": parts}], "generationConfig": gc}
+            "contents": contents, "generationConfig": gc}
     if search:
         body["tools"] = [{"google_search": {}}]
     h = {"x-goog-api-key": GEMINI_KEY}
@@ -147,26 +165,34 @@ def gem(model, system, text, img, temp, search, tokens):
         if not txt:
             LAST_ERR["gemini"] = f"{model} empty answer"
             return None
-        return txt
+        links = []
+        for ch in (cand.get("groundingMetadata") or {}).get("groundingChunks") or []:
+            w = ch.get("web") or {}
+            u = w.get("uri")
+            if u and u not in [x[1] for x in links]:
+                links.append((w.get("title") or "source", u))
+        return txt, links[:3]
     except Exception as e:
         LAST_ERR["gemini"] = "parse: " + str(e)[:150]
         return None
 
-def groq(model, system, text, img, temp, tokens):
+def groq(system, history, text, img, temp):
     if not GROQ_KEY:
         LAST_ERR["groq"] = "no GROQ_API_KEY set"
         return None
+    msgs = [{"role": "system", "content": system}]
+    for h in history:
+        msgs.append({"role": "assistant" if h["role"] == "model" else "user", "content": h["text"]})
     if img and img[0]:
         data_url = f"data:{img[1]};base64,{base64.b64encode(img[0]).decode()}"
         content = [{"type": "text", "text": text},
                    {"type": "image_url", "image_url": {"url": data_url}}]
     else:
         content = text
-    msgs = [{"role": "system", "content": system}, {"role": "user", "content": content}]
-    body = {"model": model, "messages": msgs, "temperature": temp,
-            "max_completion_tokens": tokens}
-    tkey = "groq:" + model
-    if tkey not in THINK_BAD:
+    msgs.append({"role": "user", "content": content})
+    body = {"model": GROQ_MODEL, "messages": msgs, "temperature": temp,
+            "max_completion_tokens": 600}
+    if "groq" not in THINK_BAD:
         body["reasoning_effort"] = "none"
     r = None
     for _ in range(2):
@@ -179,9 +205,9 @@ def groq(model, system, text, img, temp, tokens):
             return None
         if r.status_code == 200:
             break
-        LAST_ERR["groq"] = f"{model} {r.status_code}: {r.text[:150]}"
+        LAST_ERR["groq"] = f"{r.status_code}: {r.text[:150]}"
         if r.status_code == 400 and "reasoning_effort" in body:
-            THINK_BAD.add(tkey)
+            THINK_BAD.add("groq")
             body.pop("reasoning_effort")
             continue
         return None
@@ -191,42 +217,38 @@ def groq(model, system, text, img, temp, tokens):
         out = r.json()["choices"][0]["message"]["content"]
         out = re.sub(r"<think>.*?</think>", "", out or "", flags=re.S).strip()
         if not out:
-            LAST_ERR["groq"] = f"{model} empty answer"
+            LAST_ERR["groq"] = "empty answer"
             return None
-        return out
+        return out, []
     except Exception as e:
         LAST_ERR["groq"] = "parse: " + str(e)[:150]
         return None
 
-def build_items(system, text, img, temp, search, tokens):
-    g, q = [], []
-    if USE_GEMINI:
-        g.append(("gemini:" + MODEL, lambda: gem(MODEL, system, text, img, temp, search, tokens)))
-        if MODEL2:
-            g.append(("gemini:" + MODEL2, lambda: gem(MODEL2, system, text, img, temp, False, tokens)))
-    if GROQ_KEY:
-        for m in (GROQ_MODEL, GROQ_MODEL_2):
-            if m:
-                q.append(("groq:" + m, lambda m=m: groq(m, system, text, img, temp, tokens)))
-    return (q + g) if GROQ_FIRST else (g + q)
+def ai_full(system, history, text, img=None, temp=0, search=True, tokens=800):
+    fns = [
+        lambda: gem(MODEL, system, history, text, img, temp, search, tokens),
+        lambda: gem(MODEL2, system, history, text, img, temp, False, tokens),
+        lambda: groq(system, history, text, img, temp),
+    ]
+    r = race(fns, HEDGE)
+    return r if r else (None, [])
 
-def ai_who(system, text, img=None, temp=0, search=True, tokens=ANSWER_TOKENS):
-    return race(build_items(system, text, img, temp, search, tokens), HEDGE)
-
-def ai(system, text, img=None, temp=0, search=True, tokens=ANSWER_TOKENS):
-    return ai_who(system, text, img, temp, search, tokens)[0]
-
-def err_for(label):
-    return LAST_ERR["groq"] if label.startswith("groq") else LAST_ERR["gemini"]
+def ai(system, history, text, img=None, temp=0, search=True, tokens=800):
+    return ai_full(system, history, text, img, temp, search, tokens)[0]
 
 def ai_test():
-    lines = [f"Order: {'Groq first' if GROQ_FIRST else 'Gemini first'} | hedge {HEDGE}s | "
-             f"Gemini {'ON' if USE_GEMINI else 'OFF'}"]
-    for label, fn in build_items("Reply with the single word OK.", "ping", None, 0, False, 50):
+    sysm = "Reply with the single word OK."
+    lines = [f"Gemini: {MODEL} | backup: {MODEL2}",
+             f"Groq: key {'set' if GROQ_KEY else 'MISSING'}, model {GROQ_MODEL}",
+             f"Hedge: {HEDGE}s"]
+    tests = (("Gemini", "gemini", lambda: gem(MODEL, sysm, [], "ping", None, 0, False, 200)),
+             ("Gemini backup", "gemini", lambda: gem(MODEL2, sysm, [], "ping", None, 0, False, 200)),
+             ("Groq", "groq", lambda: groq(sysm, [], "ping", None, 0)))
+    for label, key, fn in tests:
         t0 = time.time()
         r = fn()
         ms = int((time.time() - t0) * 1000)
-        lines.append(f"{label}: OK {ms} ms" if r else f"{label} FAIL: {err_for(label)}")
+        lines.append(f"{label}: OK {ms} ms" if r else f"{label} FAIL: {LAST_ERR[key]}")
     return "\n".join(lines)
 
 async def get_image(event):
@@ -239,6 +261,27 @@ async def get_image(event):
     except Exception:
         pass
     return None, None
+
+# ---------------- web pictures (Wikipedia) ----------------
+
+def wiki_image(term):
+    try:
+        r = S.get("https://en.wikipedia.org/w/api.php", params={
+            "action": "query", "generator": "search", "gsrsearch": term, "gsrlimit": 5,
+            "prop": "pageimages", "piprop": "thumbnail", "pithumbsize": 900,
+            "format": "json"}, headers=UA, timeout=20)
+        pages = (r.json().get("query") or {}).get("pages") or {}
+        for p in sorted(pages.values(), key=lambda x: x.get("index", 99)):
+            th = p.get("thumbnail") or {}
+            if th.get("source"):
+                im = S.get(th["source"], headers=UA, timeout=30)
+                if im.status_code == 200 and len(im.content) < 9000000:
+                    title = p["title"]
+                    page = "https://en.wikipedia.org/wiki/" + quote(title.replace(" ", "_"))
+                    return im.content, title, page
+    except Exception as e:
+        print("wiki error:", e)
+    return None
 
 # ---------------- Exness API (read-only prices) ----------------
 
@@ -470,6 +513,8 @@ def date_range(low, now):
     return None
 
 def quick_plan(text, names):
+    if "?" not in text:
+        return None
     metric = None
     for rx, name in METRIC_WORDS:
         if rx.search(text):
@@ -510,14 +555,12 @@ def exness_answer(question):
         plan = quick_plan(question, names)
     except Exception:
         plan = None
-    if plan is None and not PLAN_AI:
-        return None
     if plan is None:
         now = datetime.now(TZ)
         sysmsg = (PLAN_SYSTEM.replace("{date}", now.strftime("%Y-%m-%d"))
                   .replace("{weekday}", now.strftime("%A"))
                   .replace("{list}", ", ".join(names[:400]) or "unknown"))
-        out = ai(sysmsg, question, None, 0, False, 300)
+        out = ai(sysmsg, [], question, None, 0, False, 300)
         m = re.search(r"\{.*\}", out or "", re.S)
         if not m:
             return None
@@ -673,14 +716,16 @@ def answer_question(text):
             return a
     except Exception as e:
         print("table answer error:", e)
-    if PRICE_RE.search(text):
+    if re.search(r"\b(price|high|low|open|close|range|pip|pips|move|moved|candle|"
+                 r"gold|xau|xag|eur|usd|gbp|jpy|chf|aud|nzd|cad|btc|eth|oil|nas|"
+                 r"us30|ustec|spx|dxy)\b", text, re.I) and "?" in text:
         try:
             a = exness_answer(text)
             if a:
                 return a
         except Exception as e:
             print("exness error:", e)
-    return ai(SYSTEM, text, None, 0, SEARCH_USERBOT, ANSWER_TOKENS)
+    return ai(SYSTEM, [], text, None, 0, SEARCH_USERBOT, 800)
 
 def exness_test(instr):
     lines = []
@@ -710,9 +755,8 @@ def table_loop():
                 if time.time() - _gateway_at > 1800:
                     get_gateway(True)
                 build_table()
-            if USE_GEMINI:
-                S.get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1",
-                      headers={"x-goog-api-key": GEMINI_KEY}, timeout=10)
+            S.get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1",
+                  headers={"x-goog-api-key": GEMINI_KEY}, timeout=10)
             if GROQ_KEY:
                 S.get("https://api.groq.com/openai/v1/models",
                       headers={"Authorization": "Bearer " + GROQ_KEY}, timeout=10)
@@ -720,7 +764,7 @@ def table_loop():
             print("table loop error:", e)
         time.sleep(TABLE_EVERY)
 
-# ---------------- keep-alive web server (Render needs an open port) ----------------
+# ---------------- keep-alive web server ----------------
 
 class Ping(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -732,319 +776,437 @@ threading.Thread(
     daemon=True).start()
 
 client = TelegramClient(StringSession(SESSION), API_ID, API_HASH)
+client2 = TelegramClient(StringSession(SESSION_2), API_ID, API_HASH) if SESSION_2 else None
+bot_client = TelegramClient(StringSession(BOT_SESSION), API_ID, API_HASH)
 
-# ---------------- saved settings ----------------
+# ---------------- saved settings and memory ----------------
 
-st = {"routes": [], "mode": "on", "groups": []}
-cfg_msg = None
-seen = set()
-
-async def find_saved(prefix):
+async def find_saved(cl, prefix):
     for kw in ({"search": prefix, "limit": 30}, {"limit": 500}):
         try:
-            async for m in client.iter_messages("me", **kw):
+            async for m in cl.iter_messages("me", **kw):
                 if m.raw_text and m.raw_text.startswith(prefix):
                     return m
         except Exception:
             pass
     return None
 
-async def load():
-    global cfg_msg
-    m = await find_saved("CONFIG:")
-    if not m:
-        return
-    try:
-        data = json.loads(m.raw_text[7:])
-    except Exception:
-        return
-    if "routes" in data:
-        st["routes"] = data["routes"]
-    for k in ("mode", "groups"):
-        if k in data:
-            st[k] = data[k]
-    if not st["groups"] and data.get("comment"):
-        st["groups"] = list(data["comment"])
-    cfg_msg = m
-
-async def save():
-    global cfg_msg
-    txt = "CONFIG:" + json.dumps(st)
-    if cfg_msg:
+async def load_memory():
+    global mem_msg
+    m = await find_saved(client, "MEMORY:")
+    if m and m.file:
         try:
-            await cfg_msg.edit(txt)
-            return
-        except Exception as e:
-            if "not modified" in str(e).lower():
-                return
-    cfg_msg = await client.send_message("me", txt)
+            data = await m.download_media(bytes)
+            memory.update(json.loads(data.decode()))
+            mem_msg = m
+        except Exception:
+            pass
 
-def status_text():
-    routes = ("\n".join(f"{i}. {r['watch']} -> {r['target']}"
-                        for i, r in enumerate(st["routes"], 1)) if st["routes"] else "none")
-    on = st["mode"] != "off"
-    return (f"Routes (watching -> target):\n{routes}\n"
-            f"Comment first under: {', '.join(st['groups']) or 'none'}\n"
-            f"Mode: {'ON (answers every post)' if on else 'OFF (paused)'}")
+async def save_memory():
+    global mem_msg
+    f = io.BytesIO(json.dumps(memory).encode())
+    f.name = "memory.json"
+    new = await client.send_file("me", f, caption="MEMORY: do not delete")
+    if mem_msg:
+        try:
+            await mem_msg.delete()
+        except Exception:
+            pass
+    mem_msg = new
+
+async def memory_saver():
+    global mem_dirty
+    while True:
+        await asyncio.sleep(60)
+        if mem_dirty:
+            mem_dirty = False
+            try:
+                await save_memory()
+            except Exception:
+                mem_dirty = True
+
+def trim(hist):
+    hist = hist[-MAX_MEM:]
+    while hist and hist[0]["role"] != "user":
+        hist = hist[1:]
+    return hist
 
 # ---------------- Telegram data center and speed check ----------------
 
-async def dc_report():
+async def dc_report(cl, label):
     try:
-        near = await client(functions.help.GetNearestDcRequest())
+        near = await cl(functions.help.GetNearestDcRequest())
         ts = []
         for _ in range(15):
             t = time.perf_counter()
-            await client(functions.help.GetNearestDcRequest())
+            await cl(functions.help.GetNearestDcRequest())
             ts.append((time.perf_counter() - t) * 1000)
             await asyncio.sleep(0.05)
         ts.sort()
         p50 = ts[len(ts) // 2]
         p95 = ts[min(len(ts) - 1, int(len(ts) * 0.95))]
-        return (f"Account DC{near.this_dc}, nearest DC{near.nearest_dc} ({near.country}).\n"
-                f"Round trip to Telegram from this server: median {p50:.0f} ms, slowest {p95:.0f} ms")
+        return (f"Account {label}: account DC{near.this_dc}, nearest DC{near.nearest_dc} "
+                f"({near.country}).\nRound trip to Telegram from this server: "
+                f"median {p50:.0f} ms, slowest {p95:.0f} ms")
     except Exception as e:
-        return f"DC check error: {str(e)[:200]}"
+        return f"Account {label}: DC check error: {str(e)[:200]}"
 
-# ---------------- image reading test (send an image to Saved Messages with caption readtest) ----------------
+# ---------------- admin check for groups (cached) ----------------
 
-async def do_readtest(event):
-    img = await get_image(event)
-    if not img[0]:
-        await client.send_message("me", "Send an IMAGE with the caption: readtest")
-        return
-    items = build_items("You read images accurately.", EXTRACT, img, 0, False, READ_TOKENS)
-    if not items:
-        await client.send_message("me", "No AI is configured.")
-        return
-
-    async def one(label, fn):
-        t = time.time()
-        try:
-            r = await asyncio.to_thread(fn)
-        except Exception:
-            r = None
-        ms = int((time.time() - t) * 1000)
-        if r:
-            return f"{label}: {ms} ms\n{r[:300]}"
-        return f"{label}: FAILED after {ms} ms\n{err_for(label)}"
-
-    res = await asyncio.gather(*[one(l, f) for l, f in items])
-    await client.send_message("me", ("READ TEST\n\n" + "\n\n".join(res))[:4000])
-
-# ---------------- commands (send them in Saved Messages) ----------------
-
-@client.on(events.NewMessage(chats="me"))
-async def commands(event):
-    t = (event.raw_text or "").strip()
-    if t.lower() in ("readtest", "/readtest"):
-        await do_readtest(event)
-        return
-    if not t.startswith("/"):
-        return
+_admins = {}
+async def admin_ids(cl, chat):
+    key = (id(cl), chat.id)
+    ent = _admins.get(key)
+    if ent and time.time() - ent[0] < 600:
+        return ent[1]
+    ids = set()
+    ok = False
     try:
-        parts = t.split(None, 1)
-        c = parts[0].lower()
-        arg = parts[1].strip() if len(parts) > 1 else ""
-        tokens = arg.replace("->", " ").replace(">", " ").replace(",", " ").split()
-        if c == "/add":
-            if len(tokens) != 2:
-                msg = "Use: /add watching, target\nExample: /add algotradelab, algoswingtrade"
-            else:
-                w, g = norm(tokens[0]), norm(tokens[1])
-                if any(r["watch"] == w and r["target"] == g for r in st["routes"]):
-                    msg = "That route already exists.\n\n" + status_text()
-                else:
-                    st["routes"].append({"watch": w, "target": g})
-                    await save()
-                    msg = f"Added: {w} -> {g}\n\n" + status_text()
-        elif c == "/remove":
-            if not tokens:
-                msg = "Use: /remove watching [target]"
-            else:
-                w = norm(tokens[0])
-                g = norm(tokens[1]) if len(tokens) > 1 else None
-                keep, gone = [], []
-                for r in st["routes"]:
-                    if (r["watch"] == w or w in r["watch"]) and (g is None or r["target"] == g):
-                        gone.append(f"{r['watch']} -> {r['target']}")
-                    else:
-                        keep.append(r)
-                st["routes"] = keep
-                await save()
-                msg = (f"Removed: {', '.join(gone)}" if gone else "Not found") + "\n\n" + status_text()
-        elif c == "/addgroup":
-            names = [norm(x) for x in arg.split(",") if x.strip()]
-            if not names:
-                msg = "Use: /addgroup channelname   (comments first under that channel's posts)"
-            else:
-                for n in names:
-                    if n not in st["groups"]:
-                        st["groups"].append(n)
-                await save()
-                msg = f"Added: {', '.join(names)}\n\n" + status_text()
-        elif c == "/removegroup":
-            n = norm(arg)
-            if not n:
-                msg = "Use: /removegroup channelname"
-            else:
-                keep = [g for g in st["groups"] if not (g == n or n in g)]
-                removed = len(st["groups"]) - len(keep)
-                st["groups"] = keep
-                await save()
-                msg = ("Removed." if removed else "Not found.") + "\n\n" + status_text()
-        elif c == "/clear":
-            st["routes"] = []
-            await save()
-            msg = "Cleared all routes.\n\n" + status_text()
-        elif c == "/run":
-            st["mode"] = "on"
-            await save()
-            msg = "Bot is ON.\n\n" + status_text()
-        elif c == "/close":
-            st["mode"] = "off"
-            await save()
-            msg = "Bot is OFF (paused).\n\n" + status_text()
-        elif c == "/ready":
-            bad = await asyncio.to_thread(build_table)
-            msg = ready_text(bad)
-        elif c == "/dc":
-            msg = await dc_report()
-        elif c == "/ai":
-            msg = await asyncio.to_thread(ai_test)
-        elif c == "/exness":
-            msg = await asyncio.to_thread(exness_test, (tokens[0] if tokens else "USTEC").upper())
-        elif c == "/list":
-            msg = status_text()
-        else:
-            msg = ("Commands: /add watching, target | /remove watching | /clear | /run | /close | "
-                   "/exness USTEC | /list | /addgroup name | /removegroup name | /ready | /dc | /ai | "
-                   "send an image with caption readtest")
+        async for u in cl.iter_participants(chat, filter=ChannelParticipantsAdmins):
+            ids.add(u.id)
+        ok = True
     except Exception as e:
-        msg = f"Error: {e}"
-    await client.send_message("me", msg[:4000])
+        print("admins error:", e)
+    if ok:
+        _admins[key] = (time.time(), ids)
+        return ids
+    return ent[1] if ent else set()
 
-# ---------------- the answering handler (channel posts only) ----------------
+async def sender_ok(cl, event, chat):
+    sid = event.sender_id
+    if sid is None or sid == chat.id:
+        return True
+    return sid in await admin_ids(cl, chat)
 
-async def resolve_discussion(chat, msg_id):
-    try:
-        inp = await client.get_input_entity(chat)
-        r = await client(functions.messages.GetDiscussionMessageRequest(peer=inp, msg_id=msg_id))
-        m = r.messages[0]
-        cid = getattr(m.peer_id, "channel_id", None)
-        grp = next((c for c in r.chats if c.id == cid), None)
-        if grp is None:
-            return None
-        return utils.get_input_peer(grp), m.id
-    except Exception as e:
-        print("discussion lookup error:", e)
-        return None
+# ---------------- userbot factory (one per account) ----------------
 
-@client.on(events.NewMessage(incoming=True))
-async def handler(event):
-    t0 = time.time()
-    if st["mode"] == "off":
-        return
-    if not (event.is_channel and not event.is_group):
-        return
-    lag = t0 - event.message.date.timestamp()
-    chat = event.chat or await event.get_chat()
-    name = ((getattr(chat, "title", "") or "") + " " + (getattr(chat, "username", "") or "")).lower()
+loaders = []
 
-    do_comment = bool(st["groups"] and any(g in name for g in st["groups"]))
-    targets = []
-    for r in st["routes"]:
-        if r["watch"] in name and r["target"] not in targets:
-            targets.append(r["target"])
-    if not do_comment and not targets:
-        return
+def make_userbot(cl, label):
+    st = {"routes": [], "mode": "auto", "start": 17, "end": 24, "groups": []}
+    if label == "1" and _env_target:
+        st["routes"] = [{"watch": w, "target": _env_target} for w in _env_watch]
+    holder = {"cfg": None}
+    seen = set()
 
-    key = (chat.id, event.id)
-    if key in seen:
-        return
-    if len(seen) > 4000:
-        seen.clear()
-    seen.add(key)
+    def is_active():
+        m = st["mode"]
+        if m == "on":
+            return True
+        if m == "off":
+            return False
+        now = datetime.now(TZ)
+        return now.weekday() == 6 and st["start"] <= now.hour < st["end"]
 
-    disc = asyncio.create_task(resolve_discussion(chat, event.id)) if do_comment else None
+    def status_text():
+        routes = ("\n".join(f"{i}. {r['watch']} -> {r['target']}"
+                            for i, r in enumerate(st["routes"], 1)) if st["routes"] else "none")
+        return (f"Account {label}\n"
+                f"Routes (watching -> target):\n{routes}\n"
+                f"Groups (comment first, admin questions): {', '.join(st['groups']) or 'none'}\n"
+                f"Mode: {st['mode']} (auto = Sunday {st['start']}:00-{st['end']}:00)\n"
+                f"Answering now: {'YES' if is_active() else 'NO'}")
 
-    text = event.raw_text or ""
-    t1 = time.time()
-    img = await get_image(event)
-    t2 = time.time()
-    q = text
-    who = "-"
-    if img[0]:
-        ex, who = await asyncio.to_thread(
-            ai_who, "You extract text from images.", EXTRACT, img, 0, False, READ_TOKENS)
-        if ex and "NO_QUESTION" not in ex:
-            q = ex.strip()
-        elif "?" in text:
-            q = text
-        else:
-            print("image read failed or no question; who:", who, "err:", LAST_ERR)
-            seen.discard(key)
+    async def load():
+        m = await find_saved(cl, "CONFIG:")
+        if not m:
             return
-    elif not ("?" in text or PRICE_RE.search(text)):
-        seen.discard(key)
-        return
-    t3 = time.time()
-
-    answer = await asyncio.to_thread(answer_question, q)
-    t4 = time.time()
-    if not answer:
-        seen.discard(key)
-        return
-    answer = answer[:4000]
-
-    d = None
-    if disc is not None:
         try:
-            d = await disc
+            data = json.loads(m.raw_text[7:])
         except Exception:
-            d = None
+            return
+        if "routes" in data:
+            st["routes"] = data["routes"]
+        elif data.get("target"):
+            st["routes"] = [{"watch": norm(a), "target": norm(data["target"])}
+                            for a in data.get("allowed", [])]
+        for k in ("mode", "start", "end", "groups"):
+            if k in data:
+                st[k] = data[k]
+        if not st["groups"] and data.get("comment"):
+            st["groups"] = list(data["comment"])
+        holder["cfg"] = m
 
-    jobs = []
-    if do_comment:
-        if d:
-            jobs.append(client.send_message(d[0], answer, reply_to=d[1]))
-        else:
-            jobs.append(client.send_message(chat, answer, comment_to=event.id))
-    for g in targets:
-        jobs.append(client.send_message(g, answer))
-    res = await asyncio.gather(*jobs, return_exceptions=True)
-    if do_comment and d and isinstance(res[0], Exception):
-        print("fast comment failed, retrying normally:", res[0])
+    async def save():
+        txt = "CONFIG:" + json.dumps(st)
+        if holder["cfg"]:
+            try:
+                await holder["cfg"].edit(txt)
+                return
+            except Exception as e:
+                if "not modified" in str(e).lower():
+                    return
+        holder["cfg"] = await cl.send_message("me", txt)
+
+    loaders.append(load)
+
+    @cl.on(events.NewMessage(chats="me"))
+    async def commands(event):
+        t = (event.raw_text or "").strip()
+        if not t.startswith("/"):
+            return
         try:
-            await client.send_message(chat, answer, comment_to=event.id)
+            parts = t.split(None, 1)
+            c = parts[0].lower()
+            arg = parts[1].strip() if len(parts) > 1 else ""
+            tokens = arg.replace("->", " ").replace(">", " ").replace(",", " ").split()
+            if c == "/add":
+                if len(tokens) != 2:
+                    msg = "Use: /add watching, target\nExample: /add algotradelab, algoswingtrade"
+                else:
+                    w, g = norm(tokens[0]), norm(tokens[1])
+                    if any(r["watch"] == w and r["target"] == g for r in st["routes"]):
+                        msg = "That route already exists.\n\n" + status_text()
+                    else:
+                        st["routes"].append({"watch": w, "target": g})
+                        await save()
+                        msg = f"Added: {w} -> {g}\n\n" + status_text()
+            elif c == "/remove":
+                if not tokens:
+                    msg = "Use: /remove watching [target]"
+                else:
+                    w = norm(tokens[0])
+                    g = norm(tokens[1]) if len(tokens) > 1 else None
+                    keep, gone = [], []
+                    for r in st["routes"]:
+                        if (r["watch"] == w or w in r["watch"]) and (g is None or r["target"] == g):
+                            gone.append(f"{r['watch']} -> {r['target']}")
+                        else:
+                            keep.append(r)
+                    st["routes"] = keep
+                    await save()
+                    msg = (f"Removed: {', '.join(gone)}" if gone else "Not found") + "\n\n" + status_text()
+            elif c == "/addgroup":
+                names = [norm(x) for x in arg.split(",") if x.strip()]
+                if not names:
+                    msg = "Use: /addgroup name   (a channel or its discussion group)"
+                else:
+                    for n in names:
+                        if n not in st["groups"]:
+                            st["groups"].append(n)
+                    await save()
+                    msg = f"Group added: {', '.join(names)}\n\n" + status_text()
+            elif c == "/removegroup":
+                n = norm(arg)
+                if not n:
+                    msg = "Use: /removegroup name"
+                else:
+                    keep = [g for g in st["groups"] if not (g == n or n in g)]
+                    removed = len(st["groups"]) - len(keep)
+                    st["groups"] = keep
+                    await save()
+                    msg = ("Group removed." if removed else "Group not found.") + "\n\n" + status_text()
+            elif c == "/clear":
+                st["routes"] = []
+                await save()
+                msg = "Cleared all routes.\n\n" + status_text()
+            elif c == "/run":
+                st["mode"] = "on"
+                await save()
+                msg = "Bot is RUNNING (answers any time).\n\n" + status_text()
+            elif c == "/close":
+                st["mode"] = "off"
+                await save()
+                msg = "Bot is CLOSED (no answers).\n\n" + status_text()
+            elif c == "/auto":
+                st["mode"] = "auto"
+                await save()
+                msg = "Auto mode on.\n\n" + status_text()
+            elif c == "/hours":
+                a, b = int(tokens[0]), int(tokens[1])
+                assert 0 <= a < b <= 24
+                st["start"], st["end"] = a, b
+                await save()
+                msg = f"Sunday window: {a}:00-{b}:00\n\n" + status_text()
+            elif c == "/ready":
+                bad = await asyncio.to_thread(build_table)
+                msg = ready_text(bad)
+            elif c == "/dc":
+                msg = await dc_report(cl, label)
+            elif c == "/ai":
+                msg = await asyncio.to_thread(ai_test)
+            elif c == "/exness":
+                msg = await asyncio.to_thread(exness_test, (tokens[0] if tokens else "USTEC").upper())
+            elif c == "/list":
+                msg = status_text()
+            else:
+                msg = ("Commands: /add watching, target | /remove watching | /clear | /run | /close | "
+                       "/auto | /hours 17 24 | /exness USTEC | /list | /addgroup name | "
+                       "/removegroup name | /ready | /dc | /ai")
         except Exception as e:
-            print("comment error:", e)
-    elif do_comment and isinstance(res[0], Exception):
-        print("comment error:", res[0])
-    for r in res[1 if do_comment else 0:]:
-        if isinstance(r, Exception):
-            print("send error:", r)
-    t5 = time.time()
-    ms = int((t5 - t0) * 1000)
-    steps = (f"image {int((t2 - t1) * 1000)} | read {int((t3 - t2) * 1000)} ({who}) | "
-             f"answer {int((t4 - t3) * 1000)} | send {int((t5 - t4) * 1000)}")
-    print(f"answered in {ms} ms [{steps}] post age {lag:.1f}s: {answer[:40]}")
-    asyncio.create_task(client.send_message(
-        "me", f"⏱ {name.strip()[:30]}: {ms} ms [{steps}] (post was {lag:.1f}s old) -> {answer[:60]}"))
+            msg = f"Error: {e}"
+        await cl.send_message("me", msg[:4000])
+
+    @cl.on(events.NewMessage(incoming=True))
+    async def handler(event):
+        t0 = time.time()
+        if not is_active():
+            return
+        if not (event.is_channel or event.is_group):
+            return
+        lag = t0 - event.message.date.timestamp()
+        chat = event.chat or await event.get_chat()
+        name = ((getattr(chat, "title", "") or "") + " " + (getattr(chat, "username", "") or "")).lower()
+        is_post = bool(event.is_channel and not event.is_group)
+        fwd = event.message.fwd_from
+        copy_of = None
+        if event.is_group and fwd and getattr(fwd, "channel_post", None):
+            copy_of = (getattr(getattr(fwd, "from_id", None), "channel_id", None), fwd.channel_post)
+        key = (chat.id, event.id) if is_post else copy_of
+        human_group = bool(event.is_group and copy_of is None)
+
+        do_comment = bool(st["groups"] and any(g in name for g in st["groups"]))
+        targets = []
+        for r in st["routes"]:
+            if r["watch"] in name and r["target"] not in targets:
+                targets.append(r["target"])
+        do_targets = bool(targets)
+        if not do_comment and not do_targets:
+            return
+        if human_group and do_comment and not await sender_ok(cl, event, chat):
+            do_comment = False
+            if not do_targets:
+                return
+
+        marks = []
+        if key is not None:
+            if len(seen) > 4000:
+                seen.clear()
+            if do_comment:
+                if (key, "c") in seen:
+                    do_comment = False
+                else:
+                    seen.add((key, "c"))
+                    marks.append((key, "c"))
+            if do_targets:
+                if (key, "t") in seen:
+                    do_targets = False
+                else:
+                    seen.add((key, "t"))
+                    marks.append((key, "t"))
+        if not do_comment and not do_targets:
+            return
+
+        def release():
+            for m in marks:
+                seen.discard(m)
+
+        text = event.raw_text or ""
+        img = await get_image(event)
+        q = text
+        if img[0]:
+            ex = await asyncio.to_thread(ai, "You extract text from images.", [], EXTRACT,
+                                         img, 0, False, 300)
+            if ex and "NO_QUESTION" not in ex:
+                q = ex.strip()
+            elif "?" not in text:
+                release()
+                return
+        if "?" not in q:
+            release()
+            return
+
+        answer = await asyncio.to_thread(answer_question, q)
+        if not answer:
+            release()
+            return
+
+        jobs = []
+        if do_comment:
+            if is_post:
+                jobs.append(cl.send_message(chat, answer[:4000], comment_to=event.id))
+            else:
+                jobs.append(event.reply(answer[:4000]))
+        if do_targets:
+            for g in targets:
+                jobs.append(cl.send_message(g, answer[:4000]))
+        res = await asyncio.gather(*jobs, return_exceptions=True)
+        if do_comment and isinstance(res[0], Exception):
+            print("comment error:", res[0])
+            if key is not None:
+                seen.discard((key, "c"))
+        for r in res[1 if do_comment else 0:]:
+            if isinstance(r, Exception):
+                print("send error:", r)
+        ms = int((time.time() - t0) * 1000)
+        print(f"answered in {ms} ms, post age at start {lag:.1f}s: {answer[:40]}")
+        asyncio.create_task(cl.send_message(
+            "me", f"⏱ {name.strip()[:30]}: {ms} ms (post was {lag:.1f}s old when I saw it) -> {answer[:60]}"))
+
+make_userbot(client, "1")
+if client2:
+    make_userbot(client2, "2")
+
+# ---------------- VINCEY: the girlfriend bot ----------------
+
+@bot_client.on(events.NewMessage(incoming=True))
+async def vincey(event):
+    if not event.is_private:
+        return
+    cid = str(event.chat_id)
+    t = (event.raw_text or "").strip()
+    low = t.lower()
+    if low.startswith("/start"):
+        await event.reply("Hi love, it's Vincey. What's on your mind? 💕")
+        return
+    if low.startswith("/reset"):
+        memory.pop(cid, None)
+        touch()
+        await event.reply("Okay, fresh start, love. 💫")
+        return
+    img = await get_image(event)
+    if not t and not img[0]:
+        return
+    prompt = t or "Look at this image and react to it."
+    hist = memory.get(cid, [])
+    async with bot_client.action(event.chat_id, "typing"):
+        answer, links = await asyncio.to_thread(ai_full, VINCEY_SYSTEM, hist, prompt, img, 0.9, True, 800)
+    if not answer:
+        await event.reply("wait a minute")
+        return
+    entry = prompt + (" [sent an image]" if img[0] else "")
+    memory[cid] = trim(hist + [{"role": "user", "text": entry},
+                               {"role": "model", "text": answer}])
+    touch()
+    reply = answer[:3300]
+    if links:
+        reply += "\n\n🔗 Links:\n" + "\n".join(f"{i}. {ti}\n{u}" for i, (ti, u) in enumerate(links, 1))
+    await event.reply(reply[:4000], parse_mode=None, link_preview=False)
+    if t and not img[0] and WANT_IMG.search(t):
+        term = await asyncio.to_thread(
+            ai, "Reply with ONLY the 1 to 4 word subject to find a picture of. No other words.",
+            [], t, None, 0, False, 60)
+        found = await asyncio.to_thread(wiki_image, (term or t).strip()[:80])
+        if found:
+            data, title, page = found
+            f = io.BytesIO(data)
+            f.name = "photo.jpg"
+            await bot_client.send_file(event.chat_id, f, caption=f"📷 {title}\n{page}", parse_mode=None)
+        else:
+            await event.reply("I couldn't find a picture for that one, love. 💕")
 
 async def main():
-    await client.connect()
-    if not await client.is_user_authorized():
-        while True:
-            print("SESSION INVALID or revoked: make a new SESSION_STRING in Colab "
-                  "and update it in Render.")
-            await asyncio.sleep(600)
-    await load()
+    await client.start()
+    ok2 = False
+    if client2:
+        try:
+            await client2.start()
+            ok2 = True
+        except Exception as e:
+            print("account 2 failed to start:", e)
+    await bot_client.start(bot_token=BOT_TOKEN)
+    for ld in loaders:
+        try:
+            await ld()
+        except Exception as e:
+            print("load error:", e)
+    await load_memory()
+    asyncio.create_task(memory_saver())
     threading.Thread(target=table_loop, daemon=True).start()
-    try:
-        await client.send_message("me", "✅ Bot started.\n" + status_text())
-    except Exception as e:
-        print("start message error:", e)
-    await client.run_until_disconnected()
+    if ok2:
+        await asyncio.gather(client.run_until_disconnected(),
+                             client2.run_until_disconnected())
+    else:
+        await client.run_until_disconnected()
 
 loop.run_until_complete(main())
