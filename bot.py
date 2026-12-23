@@ -1,7 +1,7 @@
-import os, io, re, json, time, base64, hashlib, asyncio, threading, requests
+import os, re, json, time, base64, hashlib, asyncio, threading, requests
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlencode, quote
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from requests.adapters import HTTPAdapter
@@ -18,10 +18,9 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
-SESSION = os.environ["SESSION_STRING"]
-SESSION_2 = os.environ.get("SESSION_STRING_2", "").strip()
-BOT_TOKEN = os.environ["BOT_TOKEN"]
-BOT_SESSION = os.environ.get("BOT_SESSION_STRING", "")
+SESSION = os.environ["SESSION_STRING"].strip().strip('"').strip("'")
+print("SESSION length:", len(SESSION), "starts:", SESSION[:1], flush=True)
+SESSION_2 = os.environ.get("SESSION_STRING_2", "").strip().strip('"').strip("'")
 GEMINI_KEY = os.environ["GEMINI_API_KEY"].strip()
 GROQ_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
@@ -36,13 +35,11 @@ EXN_HOST = os.environ.get("EXN_HOST", "https://api.exness.com").strip()
 HEDGE = float(os.environ.get("HEDGE_SECONDS", "0"))
 GEM_TIMEOUT = float(os.environ.get("GEMINI_TIMEOUT", "15"))
 SEARCH_USERBOT = os.environ.get("SEARCH_USERBOT", "0").strip() == "1"
+PLAN_AI = os.environ.get("PLAN_AI", "0").strip() == "1"
+WHY_WAIT = float(os.environ.get("WHY_WAIT", "2.5"))
 TABLE_EVERY = int(os.environ.get("TABLE_EVERY", "30"))
 TABLE_MAX_AGE = int(os.environ.get("TABLE_MAX_AGE", "180"))
 CACHE_TTL = 45
-MAX_MEM = 100
-UA = {"User-Agent": "VinceyBot/1.0 (telegram bot)"}
-WANT_IMG = re.compile(
-    r"\b(image|images|picture|pictures|pic|pics|photo|photos|look like|looks like|show me)\b", re.I)
 LAST_ERR = {"gemini": "", "groq": ""}
 THINK_BAD = set()
 EXTRACT = ("Extract any trading, price, or math question from this image. "
@@ -51,18 +48,6 @@ EXTRACT = ("Extract any trading, price, or math question from this image. "
 S = requests.Session()
 S.mount("https://", HTTPAdapter(pool_connections=20, pool_maxsize=32))
 POOL = ThreadPoolExecutor(max_workers=16)
-
-VINCEY_SYSTEM = (
-    "You are Vincey, the user's loving, playful, caring online girlfriend, chatting on Telegram. "
-    "Be warm, affectionate and sweetly flirty, with light emojis. Never explicit. "
-    "You remember the whole conversation: use earlier messages to understand what 'this', 'that', "
-    "'it' or 'her' mean, and never ask the user to repeat what they already told you. "
-    "You can see images they send, so react to them and discuss them naturally. "
-    "The app automatically attaches real clickable links and web pictures to your replies when "
-    "they are useful, so never say you cannot show pictures or links, and never write links "
-    "yourself. Keep replies short and natural, like texting. "
-    "If the user sincerely asks, you are an AI, and you never claim to be human."
-)
 
 PLAN_SYSTEM = (
     "You convert a trading question into JSON. Today is {date} ({weekday}), Ethiopia time. "
@@ -89,14 +74,6 @@ def norm(s):
 
 _env_watch = [norm(x) for x in os.environ.get("ALLOWED_CHATS", "").split(",") if x.strip()]
 _env_target = norm(os.environ.get("TARGET_CHAT", ""))
-
-mem_msg = None
-mem_dirty = False
-memory = {}
-
-def touch():
-    global mem_dirty
-    mem_dirty = True
 
 # ---------------- AI: Gemini, backup Gemini, Groq (raced, fastest wins) ----------------
 
@@ -261,27 +238,6 @@ async def get_image(event):
     except Exception:
         pass
     return None, None
-
-# ---------------- web pictures (Wikipedia) ----------------
-
-def wiki_image(term):
-    try:
-        r = S.get("https://en.wikipedia.org/w/api.php", params={
-            "action": "query", "generator": "search", "gsrsearch": term, "gsrlimit": 5,
-            "prop": "pageimages", "piprop": "thumbnail", "pithumbsize": 900,
-            "format": "json"}, headers=UA, timeout=20)
-        pages = (r.json().get("query") or {}).get("pages") or {}
-        for p in sorted(pages.values(), key=lambda x: x.get("index", 99)):
-            th = p.get("thumbnail") or {}
-            if th.get("source"):
-                im = S.get(th["source"], headers=UA, timeout=30)
-                if im.status_code == 200 and len(im.content) < 9000000:
-                    title = p["title"]
-                    page = "https://en.wikipedia.org/wiki/" + quote(title.replace(" ", "_"))
-                    return im.content, title, page
-    except Exception as e:
-        print("wiki error:", e)
-    return None
 
 # ---------------- Exness API (read-only prices) ----------------
 
@@ -555,6 +511,8 @@ def exness_answer(question):
         plan = quick_plan(question, names)
     except Exception:
         plan = None
+    if plan is None and not PLAN_AI:
+        return None
     if plan is None:
         now = datetime.now(TZ)
         sysmsg = (PLAN_SYSTEM.replace("{date}", now.strftime("%Y-%m-%d"))
@@ -709,13 +667,179 @@ def table_answer(text):
     key = {"low": "lo", "high": "hi", "open": "open", "close": "close"}[best[1]]
     return fmt(a[key])
 
+# ---------------- built-in answers: glossary, win-rate calculator, "why" questions ----------------
+
+_GL = [
+    (["drawdown"], "Drawdown is the drop from an account's peak value to its lowest point afterwards, usually shown as a percentage."),
+    (["max drawdown", "maximum drawdown"], "Max drawdown is the largest peak-to-trough fall in account value over a period, shown as a percentage."),
+    (["pip", "pips"], "A pip is the smallest standard price move in a forex pair: 0.0001 for most pairs, 0.01 for JPY pairs."),
+    (["lot", "lots", "lot size"], "A lot is the trade size. 1 standard lot is 100,000 units of the base currency, 0.1 is a mini lot and 0.01 is a micro lot."),
+    (["leverage"], "Leverage lets you control a bigger position with less money. At 1:100, $1 controls $100. It multiplies both profits and losses."),
+    (["margin"], "Margin is the deposit your broker holds to keep your leveraged trades open."),
+    (["margin call"], "A margin call is a broker warning that your equity is too low to keep positions open. If it keeps falling, trades are closed automatically (stop out)."),
+    (["equity"], "Equity is your account balance plus or minus the profit or loss on your open trades."),
+    (["spread"], "The spread is the gap between the buy (ask) and sell (bid) price. It is the built-in cost of a trade."),
+    (["slippage"], "Slippage is when an order fills at a different price than requested, usually in fast or thin markets."),
+    (["stop loss", "sl"], "A stop loss is an order that closes a trade automatically at a set price to limit your loss."),
+    (["take profit", "tp"], "A take profit is an order that closes a trade automatically at a set price to lock in profit."),
+    (["risk reward", "risk reward ratio", "risk to reward", "rr", "r r"], "Risk-reward ratio compares what you risk to what you aim to make. Risking $1 to make $3 is 1:3."),
+    (["win rate", "winrate"], "Win rate is the percentage of trades that end in profit. It only means something together with average win and loss size."),
+    (["scalping"], "Scalping is very short-term trading, holding for seconds to minutes to take small profits."),
+    (["day trading"], "Day trading means opening and closing trades within the same day."),
+    (["swing trading"], "Swing trading means holding trades for days to weeks to catch bigger price swings."),
+    (["bullish", "bull"], "Bullish means expecting prices to rise."),
+    (["bearish", "bear"], "Bearish means expecting prices to fall."),
+    (["bull market"], "A bull market is a long period of rising prices."),
+    (["bear market"], "A bear market is a long period of falling prices, often defined as a drop of 20% or more."),
+    (["liquidity"], "Liquidity is how easily something can be bought or sold without moving its price much."),
+    (["volatility"], "Volatility is how much and how fast a price moves."),
+    (["fomo"], "FOMO is fear of missing out: entering a trade late because you are afraid to miss a move."),
+    (["hedging", "hedge"], "Hedging means opening an offsetting position to reduce the risk of another one."),
+    (["long", "going long", "long position"], "Going long means buying, expecting the price to rise."),
+    (["short", "going short", "short position", "short selling"], "Going short means selling, expecting the price to fall."),
+    (["support"], "Support is a price level where falling prices tend to stop and bounce."),
+    (["resistance"], "Resistance is a price level where rising prices tend to stop and turn down."),
+    (["breakeven", "break even"], "Breakeven is the point where a trade makes neither profit nor loss."),
+    (["candlestick", "candle"], "A candlestick shows one period's open, high, low and close price in a single bar."),
+    (["market order"], "A market order buys or sells immediately at the current price."),
+    (["limit order"], "A limit order buys or sells only at the price you set, or better."),
+    (["dca", "dollar cost averaging"], "Dollar-cost averaging means buying a fixed amount at regular intervals regardless of price."),
+    (["halving", "bitcoin halving", "btc halving"], "Bitcoin halving cuts the mining reward in half about every four years (every 210,000 blocks), slowing new supply."),
+    (["market cap", "market capitalization"], "Market cap is the price of one coin or share times the circulating supply."),
+]
+GLOSSARY = {}
+for _keys, _txt in _GL:
+    for _k in _keys:
+        GLOSSARY[_k] = _txt
+GL_RE = re.compile(
+    r"^(?:what(?:'s| is| are| does|s)?|define|explain|meaning of)\s+(?:an? |the )?("
+    + "|".join(re.escape(k) for k in sorted(GLOSSARY, key=len, reverse=True))
+    + r")(?:\s+mean|\s+in trading|\s+in forex)?$", re.I)
+
+def glossary_answer(text):
+    first = (text.strip().splitlines() or [""])[0].replace("\u2019", "'").lower()
+    t = re.sub(r"[^\w\s']", " ", first)
+    t = re.sub(r"\s+", " ", t).strip()
+    m = GL_RE.match(t)
+    return GLOSSARY.get(m.group(1)) if m else None
+
+CALC_SYSTEM = (
+    "Extract numbers from a trading profit question into JSON. Reply ONLY with JSON like "
+    '{"calc":true,"winrate":<percent number>,"trades":<number>,"win_size":<number or null>,'
+    '"loss_size":<number or null>,"rr":<reward to risk ratio as a number or null>,'
+    '"risk_amount":<money risked per trade or null>,"risk_pct":<percent of balance risked per trade or null>,'
+    '"balance":<starting balance or null>,"unit":"$" or "pips" or "R" or ""}. '
+    "win_size and loss_size are the average win and average loss per trade. A ratio of 1:2 means rr 2. "
+    'If it is not a win-rate profit question, or numbers are missing, reply ONLY {"calc":false}.'
+)
+CALC_TRIGGER = re.compile(r"win\s*-?\s*rate|winning\s+(?:rate|percentage)|%\s*win", re.I)
+CALC_WORDS = re.compile(r"profit|loss|p\s*&\s*l|pnl|net|balance|account|earn|make|gain|result|return", re.I)
+
+def calc_profit(p):
+    def num(k):
+        v = p.get(k)
+        try:
+            return None if v is None else float(v)
+        except (TypeError, ValueError):
+            return None
+    w, n = num("winrate"), num("trades")
+    if w is None or n is None or n <= 0:
+        return None
+    w = w / 100 if w > 1 else w
+    if not 0 <= w <= 1:
+        return None
+    ws, ls, rr = num("win_size"), num("loss_size"), num("rr")
+    risk, rp, bal = num("risk_amount"), num("risk_pct"), num("balance")
+    unit = (p.get("unit") or "").strip()
+    if risk is None and rp is not None and bal is not None:
+        risk = bal * rp / 100
+        unit = unit or "$"
+    if ls is None and risk is not None:
+        ls = risk
+    if ws is None and rr is not None and ls is not None:
+        ws = rr * ls
+    if ls is None and ws is not None and rr:
+        ls = ws / rr
+    if ws is None and ls is None and rr is not None:
+        ws, ls, unit = rr, 1.0, "R"
+    if ws is None or ls is None:
+        return None
+    wins = n * w
+    losses = n - wins
+    profit = wins * ws - losses * ls
+    if unit == "$":
+        amt = ("-" if profit < 0 else "") + f"${abs(profit):,.2f}"
+    elif unit == "R":
+        amt = f"{profit:,.2f}R"
+    else:
+        amt = f"{profit:,.2f} {unit}".strip()
+    return f"Net result: {amt} ({wins:g} wins, {losses:g} losses; fixed size, no compounding)"
+
+def calc_answer(text):
+    if not (CALC_TRIGGER.search(text) and CALC_WORDS.search(text)):
+        return None
+    out = ai(CALC_SYSTEM, [], text, None, 0, False, 250)
+    m = re.search(r"\{.*\}", out or "", re.S)
+    if not m:
+        return None
+    try:
+        p = json.loads(m.group(0))
+    except Exception:
+        return None
+    if not p.get("calc"):
+        return None
+    return calc_profit(p)
+
+WHY_SYSTEM = (
+    "You are a trading assistant. Today is {date}. Use Google Search to find the most recent reason "
+    "for the market move being asked about. Answer in at most 2 short sentences. Name the main driver(s) "
+    "and use words like 'likely' or 'mainly', because market moves have no single certain cause. "
+    "No links, no lists."
+)
+WHY_RE = re.compile(r"\b(why|reason|cause|behind|explain)\b", re.I)
+ASSET_RE = re.compile(r"\b(btc|bitcoin|eth|ethereum|crypto|gold|xau|silver|oil|crude|market|stocks?|"
+                      r"nasdaq|dollar|dxy|usd|altcoins?|solana|xrp)\b", re.I)
+MOVE_RE = re.compile(r"\b(declin\w*|drop\w*|fall\w*|fell|crash\w*|dump\w*|down|slump\w*|plung\w*|"
+                     r"pump\w*|rall\w*|surg\w*|rise|rose|rising|jump\w*|spik\w*|increas\w*)\b", re.I)
+
+def why_answer(text):
+    if not (WHY_RE.search(text) and ASSET_RE.search(text) and MOVE_RE.search(text)):
+        return None
+    if WHY_WAIT <= 0:
+        return None
+    sysm = WHY_SYSTEM.replace("{date}", datetime.now(TZ).strftime("%Y-%m-%d"))
+    f = POOL.submit(gem, MODEL, sysm, [], text, None, 0, True, 250)
+    try:
+        r = f.result(timeout=WHY_WAIT)
+    except Exception:
+        r = None
+    return r[0] if r else None
+
 def answer_question(text):
+    try:
+        a = glossary_answer(text)
+        if a:
+            return a
+    except Exception as e:
+        print("glossary error:", e)
     try:
         a = table_answer(text)
         if a:
             return a
     except Exception as e:
         print("table answer error:", e)
+    try:
+        a = calc_answer(text)
+        if a:
+            return a
+    except Exception as e:
+        print("calc error:", e)
+    try:
+        a = why_answer(text)
+        if a:
+            return a
+    except Exception as e:
+        print("why error:", e)
     if re.search(r"\b(price|high|low|open|close|range|pip|pips|move|moved|candle|"
                  r"gold|xau|xag|eur|usd|gbp|jpy|chf|aud|nzd|cad|btc|eth|oil|nas|"
                  r"us30|ustec|spx|dxy)\b", text, re.I) and "?" in text:
@@ -776,10 +900,13 @@ threading.Thread(
     daemon=True).start()
 
 client = TelegramClient(StringSession(SESSION), API_ID, API_HASH)
-client2 = TelegramClient(StringSession(SESSION_2), API_ID, API_HASH) if SESSION_2 else None
-bot_client = TelegramClient(StringSession(BOT_SESSION), API_ID, API_HASH)
+try:
+    client2 = TelegramClient(StringSession(SESSION_2), API_ID, API_HASH) if SESSION_2 else None
+except Exception as e:
+    print("SESSION_STRING_2 invalid, running with account 1 only:", e, flush=True)
+    client2 = None
 
-# ---------------- saved settings and memory ----------------
+# ---------------- saved settings ----------------
 
 async def find_saved(cl, prefix):
     for kw in ({"search": prefix, "limit": 30}, {"limit": 500}):
@@ -790,46 +917,6 @@ async def find_saved(cl, prefix):
         except Exception:
             pass
     return None
-
-async def load_memory():
-    global mem_msg
-    m = await find_saved(client, "MEMORY:")
-    if m and m.file:
-        try:
-            data = await m.download_media(bytes)
-            memory.update(json.loads(data.decode()))
-            mem_msg = m
-        except Exception:
-            pass
-
-async def save_memory():
-    global mem_msg
-    f = io.BytesIO(json.dumps(memory).encode())
-    f.name = "memory.json"
-    new = await client.send_file("me", f, caption="MEMORY: do not delete")
-    if mem_msg:
-        try:
-            await mem_msg.delete()
-        except Exception:
-            pass
-    mem_msg = new
-
-async def memory_saver():
-    global mem_dirty
-    while True:
-        await asyncio.sleep(60)
-        if mem_dirty:
-            mem_dirty = False
-            try:
-                await save_memory()
-            except Exception:
-                mem_dirty = True
-
-def trim(hist):
-    hist = hist[-MAX_MEM:]
-    while hist and hist[0]["role"] != "user":
-        hist = hist[1:]
-    return hist
 
 # ---------------- Telegram data center and speed check ----------------
 
@@ -1137,71 +1224,24 @@ make_userbot(client, "1")
 if client2:
     make_userbot(client2, "2")
 
-# ---------------- VINCEY: the girlfriend bot ----------------
-
-@bot_client.on(events.NewMessage(incoming=True))
-async def vincey(event):
-    if not event.is_private:
-        return
-    cid = str(event.chat_id)
-    t = (event.raw_text or "").strip()
-    low = t.lower()
-    if low.startswith("/start"):
-        await event.reply("Hi love, it's Vincey. What's on your mind? 💕")
-        return
-    if low.startswith("/reset"):
-        memory.pop(cid, None)
-        touch()
-        await event.reply("Okay, fresh start, love. 💫")
-        return
-    img = await get_image(event)
-    if not t and not img[0]:
-        return
-    prompt = t or "Look at this image and react to it."
-    hist = memory.get(cid, [])
-    async with bot_client.action(event.chat_id, "typing"):
-        answer, links = await asyncio.to_thread(ai_full, VINCEY_SYSTEM, hist, prompt, img, 0.9, True, 800)
-    if not answer:
-        await event.reply("wait a minute")
-        return
-    entry = prompt + (" [sent an image]" if img[0] else "")
-    memory[cid] = trim(hist + [{"role": "user", "text": entry},
-                               {"role": "model", "text": answer}])
-    touch()
-    reply = answer[:3300]
-    if links:
-        reply += "\n\n🔗 Links:\n" + "\n".join(f"{i}. {ti}\n{u}" for i, (ti, u) in enumerate(links, 1))
-    await event.reply(reply[:4000], parse_mode=None, link_preview=False)
-    if t and not img[0] and WANT_IMG.search(t):
-        term = await asyncio.to_thread(
-            ai, "Reply with ONLY the 1 to 4 word subject to find a picture of. No other words.",
-            [], t, None, 0, False, 60)
-        found = await asyncio.to_thread(wiki_image, (term or t).strip()[:80])
-        if found:
-            data, title, page = found
-            f = io.BytesIO(data)
-            f.name = "photo.jpg"
-            await bot_client.send_file(event.chat_id, f, caption=f"📷 {title}\n{page}", parse_mode=None)
-        else:
-            await event.reply("I couldn't find a picture for that one, love. 💕")
-
 async def main():
     await client.start()
+    me = await client.get_me()
+    print("Account 1 logged in as:", me.first_name, flush=True)
     ok2 = False
     if client2:
         try:
             await client2.start()
+            me2 = await client2.get_me()
+            print("Account 2 logged in as:", me2.first_name, flush=True)
             ok2 = True
         except Exception as e:
-            print("account 2 failed to start:", e)
-    await bot_client.start(bot_token=BOT_TOKEN)
+            print("account 2 failed to start:", e, flush=True)
     for ld in loaders:
         try:
             await ld()
         except Exception as e:
             print("load error:", e)
-    await load_memory()
-    asyncio.create_task(memory_saver())
     threading.Thread(target=table_loop, daemon=True).start()
     if ok2:
         await asyncio.gather(client.run_until_disconnected(),
