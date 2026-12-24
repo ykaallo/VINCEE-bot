@@ -1,7 +1,7 @@
-import os, re, json, time, base64, hashlib, asyncio, threading, requests
+import os, io, re, json, time, base64, hashlib, asyncio, threading, requests
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlencode
+from urllib.parse import urlencode, quote
 from zoneinfo import ZoneInfo
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from requests.adapters import HTTPAdapter
@@ -18,9 +18,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
-SESSION = os.environ["SESSION_STRING"].strip().strip('"').strip("'")
-print("SESSION length:", len(SESSION), "starts:", SESSION[:1], flush=True)
-SESSION_2 = os.environ.get("SESSION_STRING_2", "").strip().strip('"').strip("'")
+SESSION = os.environ["SESSION_STRING"]
+SESSION_2 = os.environ.get("SESSION_STRING_2", "").strip()
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+BOT_SESSION = os.environ.get("BOT_SESSION_STRING", "")
 GEMINI_KEY = os.environ["GEMINI_API_KEY"].strip()
 GROQ_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
@@ -35,11 +36,13 @@ EXN_HOST = os.environ.get("EXN_HOST", "https://api.exness.com").strip()
 HEDGE = float(os.environ.get("HEDGE_SECONDS", "0"))
 GEM_TIMEOUT = float(os.environ.get("GEMINI_TIMEOUT", "15"))
 SEARCH_USERBOT = os.environ.get("SEARCH_USERBOT", "0").strip() == "1"
-PLAN_AI = os.environ.get("PLAN_AI", "0").strip() == "1"
-WHY_WAIT = float(os.environ.get("WHY_WAIT", "2.5"))
 TABLE_EVERY = int(os.environ.get("TABLE_EVERY", "30"))
 TABLE_MAX_AGE = int(os.environ.get("TABLE_MAX_AGE", "180"))
 CACHE_TTL = 45
+MAX_MEM = 100
+UA = {"User-Agent": "VinceyBot/1.0 (telegram bot)"}
+WANT_IMG = re.compile(
+    r"\b(image|images|picture|pictures|pic|pics|photo|photos|look like|looks like|show me)\b", re.I)
 LAST_ERR = {"gemini": "", "groq": ""}
 THINK_BAD = set()
 EXTRACT = ("Extract any trading, price, or math question from this image. "
@@ -48,6 +51,18 @@ EXTRACT = ("Extract any trading, price, or math question from this image. "
 S = requests.Session()
 S.mount("https://", HTTPAdapter(pool_connections=20, pool_maxsize=32))
 POOL = ThreadPoolExecutor(max_workers=16)
+
+VINCEY_SYSTEM = (
+    "You are Vincey, the user's loving, playful, caring online girlfriend, chatting on Telegram. "
+    "Be warm, affectionate and sweetly flirty, with light emojis. Never explicit. "
+    "You remember the whole conversation: use earlier messages to understand what 'this', 'that', "
+    "'it' or 'her' mean, and never ask the user to repeat what they already told you. "
+    "You can see images they send, so react to them and discuss them naturally. "
+    "The app automatically attaches real clickable links and web pictures to your replies when "
+    "they are useful, so never say you cannot show pictures or links, and never write links "
+    "yourself. Keep replies short and natural, like texting. "
+    "If the user sincerely asks, you are an AI, and you never claim to be human."
+)
 
 PLAN_SYSTEM = (
     "You convert a trading question into JSON. Today is {date} ({weekday}), Ethiopia time. "
@@ -74,6 +89,14 @@ def norm(s):
 
 _env_watch = [norm(x) for x in os.environ.get("ALLOWED_CHATS", "").split(",") if x.strip()]
 _env_target = norm(os.environ.get("TARGET_CHAT", ""))
+
+mem_msg = None
+mem_dirty = False
+memory = {}
+
+def touch():
+    global mem_dirty
+    mem_dirty = True
 
 # ---------------- AI: Gemini, backup Gemini, Groq (raced, fastest wins) ----------------
 
@@ -238,6 +261,27 @@ async def get_image(event):
     except Exception:
         pass
     return None, None
+
+# ---------------- web pictures (Wikipedia) ----------------
+
+def wiki_image(term):
+    try:
+        r = S.get("https://en.wikipedia.org/w/api.php", params={
+            "action": "query", "generator": "search", "gsrsearch": term, "gsrlimit": 5,
+            "prop": "pageimages", "piprop": "thumbnail", "pithumbsize": 900,
+            "format": "json"}, headers=UA, timeout=20)
+        pages = (r.json().get("query") or {}).get("pages") or {}
+        for p in sorted(pages.values(), key=lambda x: x.get("index", 99)):
+            th = p.get("thumbnail") or {}
+            if th.get("source"):
+                im = S.get(th["source"], headers=UA, timeout=30)
+                if im.status_code == 200 and len(im.content) < 9000000:
+                    title = p["title"]
+                    page = "https://en.wikipedia.org/wiki/" + quote(title.replace(" ", "_"))
+                    return im.content, title, page
+    except Exception as e:
+        print("wiki error:", e)
+    return None
 
 # ---------------- Exness API (read-only prices) ----------------
 
@@ -511,8 +555,6 @@ def exness_answer(question):
         plan = quick_plan(question, names)
     except Exception:
         plan = None
-    if plan is None and not PLAN_AI:
-        return None
     if plan is None:
         now = datetime.now(TZ)
         sysmsg = (PLAN_SYSTEM.replace("{date}", now.strftime("%Y-%m-%d"))
@@ -667,574 +709,13 @@ def table_answer(text):
     key = {"low": "lo", "high": "hi", "open": "open", "close": "close"}[best[1]]
     return fmt(a[key])
 
-# ---------------- built-in answers: glossary, win-rate calculator, "why" questions ----------------
-
-# One entry per line:  alias one; alias two :: definition
-GL_TEXT = r"""
-trading :: Trading is buying and selling financial instruments such as currencies, stocks, crypto or commodities to profit from price changes.
-investing; investment :: Investing means holding assets for the long term, usually years, to grow wealth, unlike short-term trading.
-forex; fx; foreign exchange; forex market :: Forex is the global market where currencies are traded. It is open 24 hours a day on weekdays and is the largest financial market.
-stock; stocks; share; shares :: A stock is a share of ownership in a company.
-commodity; commodities :: Commodities are raw goods traded in markets, such as gold, oil, silver and wheat.
-index; stock index; indices :: An index tracks the performance of a basket of assets, like the S&P 500 or the Nasdaq 100.
-etf; exchange traded fund :: An ETF is a fund that holds a basket of assets and trades on an exchange like a single stock.
-cfd; contract for difference :: A CFD is a contract that pays the difference between the opening and closing price of an asset, so you trade price moves without owning it. It is leveraged and high risk.
-futures; futures contract :: A futures contract is an agreement to buy or sell an asset at a set price on a set future date.
-options; option :: An option gives the right, but not the obligation, to buy or sell an asset at a set price before a set date.
-call option; call :: A call option gives the right to buy an asset at the strike price before expiry. It gains when the price rises.
-put option; put :: A put option gives the right to sell an asset at the strike price before expiry. It gains when the price falls.
-strike price :: The strike price is the fixed price at which an option can be exercised.
-dividend; dividends :: A dividend is a share of a company's profit paid out to its shareholders.
-ipo; initial public offering :: An IPO is when a private company first sells its shares to the public on a stock exchange.
-derivative; derivatives :: A derivative is a contract whose value comes from another asset. Futures, options and CFDs are derivatives.
-bond; bonds :: A bond is a loan to a government or company that pays interest and returns the principal at maturity.
-blue chip; blue chips :: Blue chips are shares of large, established and financially sound companies.
-penny stock; penny stocks :: A penny stock is a very low priced share of a small company. It is thinly traded and high risk.
-eps; earnings per share :: EPS is a company's profit divided by its number of shares.
-pe ratio; p/e ratio; price to earnings; price to earnings ratio :: The P/E ratio is share price divided by earnings per share. It shows how much investors pay for each dollar of earnings.
-stock split :: A stock split increases the number of shares and lowers the price per share in proportion, so the company's value does not change.
-buyback; share buyback :: A buyback is when a company repurchases its own shares, reducing the number in circulation.
-insider trading :: Insider trading is trading on important non-public information. It is illegal in most countries.
-broker :: A broker is a firm that gives you access to a market so you can place trades.
-market maker; dealing desk; dd broker :: A market maker quotes both buy and sell prices and takes the other side of client trades.
-ecn; ecn broker :: An ECN broker passes orders to a network of liquidity providers instead of trading against you, usually with tighter spreads plus a commission.
-stp; stp broker :: An STP broker routes client orders straight to liquidity providers without a dealing desk.
-demo account; paper trading :: A demo account lets you practise trading with virtual money at live prices.
-dark pool; dark pools :: A dark pool is a private exchange where large institutional orders trade away from public view.
-bid; bid price :: The bid is the highest price buyers are currently willing to pay.
-ask; ask price; offer :: The ask is the lowest price sellers are currently willing to accept.
-spread :: The spread is the difference between the bid and ask price. It is the built-in cost of entering a trade.
-tick :: A tick is the smallest possible price change of an instrument.
-pip; pips :: A pip is the standard unit of price movement in forex: 0.0001 for most pairs and 0.01 for JPY pairs.
-pipette; fractional pip :: A pipette is a tenth of a pip, the fifth decimal place on most pairs.
-point; points :: A point is a unit of price movement, usually the smallest price step shown by the platform. Its size differs by broker and instrument.
-pip value :: Pip value is how much money one pip is worth for your position size and account currency. For one standard lot of EUR/USD it is about 10 dollars.
-lot; lots; lot size; standard lot :: A lot is the trade size. 1.00 is a standard lot (100,000 units of the base currency), 0.10 is a mini lot and 0.01 is a micro lot.
-mini lot; micro lot :: A mini lot is 0.10 lot (10,000 units) and a micro lot is 0.01 lot (1,000 units).
-base currency; quote currency; counter currency :: In a pair like EUR/USD, the first currency (EUR) is the base and the second (USD) is the quote. The price shows how much quote currency one unit of base costs.
-currency pair; pair; pairs :: A currency pair shows the value of one currency against another, like EUR/USD.
-major pairs; majors :: Major pairs are the most traded pairs and all include the US dollar: EUR/USD, GBP/USD, USD/JPY and USD/CHF among them.
-minor pairs; cross pairs; crosses :: Cross pairs do not include the US dollar, such as EUR/GBP or EUR/JPY.
-exotic pairs; exotics :: Exotic pairs combine a major currency with a currency from a smaller or emerging economy, like USD/TRY. They have wider spreads and more risk.
-slippage :: Slippage is when an order fills at a different price than requested, usually in fast moves or thin liquidity.
-requote :: A requote is when the broker offers a new price because the price moved before your order could fill.
-gap; price gap :: A gap is an empty space on the chart where price jumps from one level to another with no trading in between, often after news or over the weekend.
-swap; rollover; overnight fee; swap fee :: A swap is the interest charged or paid for holding a position overnight, based on the interest rate difference between the two currencies.
-commission :: Commission is a fee some brokers charge per trade, usually per lot.
-leverage :: Leverage lets you control a bigger position with less money. At 1:100, $1 controls $100. It multiplies both profits and losses.
-margin; required margin; used margin :: Margin is the deposit the broker locks to keep your leveraged trades open.
-free margin :: Free margin is the equity you have left to open new trades after subtracting the margin already used.
-margin level :: Margin level is equity divided by used margin, shown as a percentage. If it drops too low, you get a margin call or a stop out.
-margin call :: A margin call is a broker warning that your equity is too low to keep positions open. If it keeps falling, trades are closed automatically.
-stop out; stop out level :: A stop out is when the broker automatically closes your losing positions because your margin level fell below the required level.
-equity :: Equity is your account balance plus or minus the profit or loss on your open trades.
-balance :: Balance is the money in your account from deposits and closed trades, not counting open profit or loss.
-floating profit; floating loss; floating pnl; unrealized profit :: Floating profit or loss is the gain or loss on trades that are still open. It only becomes real when you close them.
-pnl; p&l; profit and loss :: P&L is profit and loss, the money made or lost on your trades.
-roi; return on investment :: ROI is profit divided by the amount invested, shown as a percentage.
-breakeven; break even :: Breakeven is the point where a trade makes neither profit nor loss.
-long; going long; long position :: Going long means buying, expecting the price to rise.
-short; going short; short position; short selling :: Going short means selling first, expecting the price to fall so you can buy back cheaper.
-position; open position :: A position is a trade that is currently open.
-pending order :: A pending order is an instruction to open a trade automatically when price reaches a level you chose.
-market order :: A market order buys or sells immediately at the current price.
-limit order :: A limit order buys or sells only at the price you set, or better.
-buy limit; sell limit :: A buy limit is a pending order to buy below the current price. A sell limit is a pending order to sell above it.
-buy stop; sell stop :: A buy stop is a pending order to buy above the current price, used for breakouts. A sell stop is a pending order to sell below it.
-stop order; stop entry :: A stop order turns into a market order once price reaches your stop price.
-stop limit order; stop limit :: A stop-limit order turns into a limit order once the stop price is hit, so it fills only at your limit price or better.
-stop loss; sl; stoploss :: A stop loss is an order that closes a trade automatically at a set price to limit your loss.
-take profit; tp; profit target :: A take profit is an order that closes a trade automatically at a set price to lock in profit.
-trailing stop :: A trailing stop is a stop loss that follows the price by a set distance as the trade moves in your favour, locking in profit.
-oco; one cancels the other :: OCO links two orders so that when one fills, the other is cancelled automatically.
-gtc; good till cancelled; good til cancelled :: GTC is an order that stays active until it is filled or you cancel it.
-fok; fill or kill :: Fill or kill must be filled completely and immediately or it is cancelled.
-ioc; immediate or cancel :: Immediate or cancel fills what it can right away and cancels the rest.
-hedging; hedge :: Hedging means opening an offsetting position to reduce the risk of another one.
-scaling in; scale in :: Scaling in means entering a position in several parts instead of all at once.
-scaling out; scale out :: Scaling out means closing a position in several parts to take profit gradually.
-pyramiding :: Pyramiding means adding to a winning position as it moves in your favour.
-averaging down :: Averaging down means buying more as the price falls to lower your average entry. It raises risk if the price keeps falling.
-dca; dollar cost averaging :: Dollar-cost averaging means buying a fixed amount at regular intervals regardless of price.
-london session; european session :: The London session is the busiest forex session, roughly 08:00 to 16:00 London time, with high volume and volatility.
-new york session; ny session; us session :: The New York session runs roughly 08:00 to 17:00 New York time and is most active when US data is released.
-tokyo session; asian session; asia session :: The Asian session covers Tokyo and Sydney hours. It is usually quieter, except for JPY, AUD and NZD pairs.
-sydney session :: The Sydney session opens the forex week and has low liquidity until Tokyo opens.
-session overlap; london new york overlap :: The overlap of London and New York, roughly 13:00 to 17:00 UTC, has the highest volume and often the biggest moves.
-kill zone; killzone; kill zones :: In ICT, a kill zone is a time window with high activity and liquidity, mainly the London open and the New York open.
-nfp; non farm payrolls; nonfarm payrolls :: NFP is the US jobs report, released monthly, usually on the first Friday. It often causes big moves in USD, gold and indices.
-cpi; consumer price index :: CPI measures the change in consumer prices and is the main inflation gauge. High CPI can push central banks to raise rates.
-inflation :: Inflation is the rate at which prices rise, which reduces the purchasing power of money.
-deflation :: Deflation is a general fall in prices.
-gdp; gross domestic product :: GDP is the total value of goods and services a country produces. It is the main measure of economic size and growth.
-pmi :: PMI is a survey-based index of business activity. Above 50 signals expansion and below 50 contraction.
-fomc; fed meeting :: The FOMC is the US Federal Reserve committee that sets US interest rates. It meets about eight times a year.
-fed; federal reserve :: The Fed is the central bank of the United States.
-central bank :: A central bank manages a country's currency, money supply and interest rates, like the Fed or the ECB.
-interest rate; interest rates :: The interest rate is the cost of borrowing money, set by the central bank. Higher rates usually strengthen a currency.
-rate hike; rate cut :: A rate hike raises interest rates, which usually strengthens the currency. A rate cut lowers them, which usually weakens it.
-hawkish :: Hawkish means favouring higher interest rates to fight inflation, usually bullish for the currency.
-dovish :: Dovish means favouring lower interest rates to support growth, usually bearish for the currency.
-quantitative easing; qe :: QE is when a central bank buys bonds to put money into the economy and lower long-term rates.
-quantitative tightening; qt :: QT is when a central bank shrinks its bond holdings, pulling money out of the system.
-yield curve; inverted yield curve :: The yield curve plots bond yields by maturity. It is inverted when short-term yields exceed long-term yields, which has often come before recessions.
-yield; bond yield :: Yield is the return an investor gets on a bond, shown as a percentage. It moves opposite to the bond's price.
-recession :: A recession is a significant fall in economic activity, often counted as two quarters of falling GDP.
-stagflation :: Stagflation is high inflation together with slow growth and high unemployment.
-dxy; dollar index; us dollar index :: The DXY measures the US dollar against a basket of six major currencies, mainly the euro.
-safe haven; safe haven asset; safe havens :: Safe havens are assets investors buy in times of fear, such as gold, the US dollar, the Swiss franc and the yen.
-risk on; risk off; risk on risk off :: Risk-on means investors buy riskier assets like stocks and crypto. Risk-off means they move to safe assets.
-carry trade :: A carry trade borrows in a low interest rate currency to buy a high interest rate one, earning the rate difference.
-intervention; currency intervention :: Intervention is when a central bank buys or sells its own currency to influence the exchange rate.
-devaluation; depreciation :: Devaluation is a deliberate fall in a currency's value. Depreciation is a market-driven fall.
-purchasing power parity; ppp :: PPP says exchange rates should adjust so the same goods cost the same in different countries.
-interest rate parity :: Interest rate parity says the interest rate gap between two countries should equal the gap between the forward and spot exchange rate.
-fundamental analysis :: Fundamental analysis values an asset using economic data, news, earnings and other real-world factors.
-technical analysis :: Technical analysis studies price charts, patterns and indicators to forecast future moves.
-sentiment analysis; market sentiment :: Market sentiment is the overall mood of traders, bullish or bearish, towards an asset.
-on chain analysis :: On-chain analysis studies blockchain data such as transfers, wallets and exchange flows to judge crypto activity.
-price action :: Price action is trading based on raw price movement and candles, with few or no indicators.
-intermarket analysis :: Intermarket analysis studies how bonds, stocks, currencies and commodities influence each other.
-multi timeframe analysis; mtf; top down analysis :: Multi-timeframe analysis checks several timeframes, using higher ones for direction and lower ones for entries.
-confluence :: Confluence is when several signals or levels agree at the same price, strengthening a trade idea.
-timeframe :: A timeframe is the period each candle represents, such as 1 minute, 1 hour or 1 day.
-trend :: A trend is the general direction of price: up, down or sideways.
-uptrend :: An uptrend is a series of higher highs and higher lows.
-downtrend :: A downtrend is a series of lower highs and lower lows.
-sideways market; ranging market; range; consolidation :: A range or consolidation is when price moves between support and resistance without a clear direction.
-higher high; higher low; lower high; lower low; hh; hl; lh; ll :: Higher highs and higher lows mark an uptrend. Lower highs and lower lows mark a downtrend.
-swing high; swing low :: A swing high is a peak with lower highs on both sides. A swing low is a trough with higher lows on both sides.
-support :: Support is a price level where falling prices tend to stop and bounce.
-resistance :: Resistance is a price level where rising prices tend to stop and turn down.
-support and resistance :: Support is a level where falling price tends to bounce. Resistance is a level where rising price tends to turn down. A broken support often becomes resistance and the reverse.
-supply zone; demand zone; supply and demand; supply and demand zone :: A supply zone is an area where selling pushed price down sharply. A demand zone is where buying pushed it up. Price often reacts when it returns there.
-trendline :: A trendline is a line along swing lows (uptrend) or swing highs (downtrend) that shows direction and possible support or resistance.
-channel; price channel :: A channel is two parallel trendlines with price moving between them.
-breakout :: A breakout is when price moves beyond support, resistance or a pattern boundary, often with rising volume.
-false breakout; fakeout; fake breakout :: A false breakout is when price breaks a level but quickly returns inside, trapping breakout traders.
-retest :: A retest is when price comes back to a broken level to test it from the other side.
-pullback; retracement :: A pullback or retracement is a temporary move against the main trend before it continues.
-reversal :: A reversal is a change in the direction of a trend.
-correction :: A correction is a fall of about 10% or more from a recent high within a larger uptrend.
-crash :: A crash is a very sudden, steep fall in prices.
-bubble :: A bubble is when prices rise far above real value because of hype, before a sharp fall.
-bull market :: A bull market is a long period of rising prices.
-bear market :: A bear market is a long period of falling prices, often defined as a drop of 20% or more.
-bullish; bull :: Bullish means expecting prices to rise.
-bearish; bear :: Bearish means expecting prices to fall.
-market structure :: Market structure is the pattern of swing highs and lows that shows whether the market is trending up, down or ranging.
-break of structure; bos :: A break of structure is when price breaks the previous swing high in an uptrend, or swing low in a downtrend, confirming the trend continues.
-change of character; choch; market structure shift; mss :: A change of character is the first break against the prevailing structure, like a lower low in an uptrend, hinting at a possible reversal.
-order block; ob :: In SMC and ICT, an order block is the last opposite candle before a strong move that broke structure. It is seen as an area where large players placed orders.
-fair value gap; fvg; imbalance :: A fair value gap is a three-candle pattern where the wicks of the first and third candles do not overlap, leaving a gap that price often returns to fill.
-liquidity :: Liquidity is how easily an asset can be bought or sold without moving its price much. In SMC it also means clusters of resting stop orders above highs and below lows that price tends to target.
-liquidity sweep; liquidity grab; stop hunt; stop run :: A liquidity sweep is when price briefly spikes past an obvious high or low to trigger stop orders, then reverses.
-equal highs; equal lows; eqh; eql :: Equal highs or lows are levels touched two or more times where many stop orders pile up, which price often targets.
-inducement :: Inducement is a minor move that lures traders into an early entry before price makes the real move.
-premium and discount; premium discount :: In ICT, a range is split at 50%. Above is premium, where selling is preferred. Below is discount, where buying is preferred.
-breaker block :: A breaker block is a failed order block that price broke through and now acts as support or resistance from the other side.
-optimal trade entry; ote :: OTE is an entry in the 62% to 79% retracement zone of a move, common in ICT trading.
-smart money; institutional traders :: Smart money means large institutions such as banks and funds, believed to have more capital and information than retail traders.
-smart money concepts; smc; ict; inner circle trader :: SMC, popularised as ICT, is a style of trading built on how large institutions are believed to move price: liquidity, order blocks, fair value gaps and market structure. These are retail trading frameworks, not proven by academic research.
-amd; power of three; accumulation manipulation distribution :: Power of Three says price moves in three phases: accumulation, manipulation (a false move that takes liquidity) and distribution (the real move).
-accumulation :: Accumulation is when large buyers quietly build positions in a range before a rise.
-distribution :: Distribution is when large holders quietly sell in a range before a fall.
-markup; markdown :: In the Wyckoff cycle, markup is the rising phase after accumulation and markdown is the falling phase after distribution.
-wyckoff; wyckoff method; wyckoff theory :: The Wyckoff Method, from Richard Wyckoff, describes market cycles in four phases: accumulation, markup, distribution and markdown, read through price and volume.
-spring; upthrust :: In Wyckoff, a spring is a brief drop below support that quickly recovers, signalling the end of accumulation. An upthrust is the opposite at resistance.
-dow theory :: Dow Theory, from Charles Dow, says the market discounts everything, trends have three phases (accumulation, public participation, excess), indices must confirm each other, volume should confirm the trend, and a trend continues until a clear reversal.
-elliott wave; elliott wave theory :: Elliott Wave Theory says price moves in repeating waves driven by crowd psychology: five impulse waves with the trend and three corrective waves (A, B, C) against it.
-fibonacci; fibonacci retracement; fib; fib retracement :: Fibonacci retracement marks possible pullback levels in a move using ratios 23.6%, 38.2%, 50%, 61.8% and 78.6%.
-fibonacci extension; fib extension :: Fibonacci extensions project profit targets beyond a move using ratios such as 127.2%, 161.8% and 261.8%.
-golden ratio; golden pocket :: The golden ratio is 61.8%. The golden pocket is the 61.8% to 65% retracement zone.
-gann; gann theory :: Gann theory, from W.D. Gann, uses geometric angles, time cycles and price squares to forecast markets. It is controversial.
-harmonic patterns; gartley; butterfly; bat; crab :: Harmonic patterns such as Gartley, Bat, Butterfly and Crab use specific Fibonacci ratios between price swings to find reversal zones.
-ichimoku; ichimoku cloud; kumo :: Ichimoku Cloud is an indicator that shows trend, momentum, support and resistance. Price above the cloud is bullish and below it is bearish.
-market profile; value area; poc; point of control :: Market Profile shows how much trading happened at each price. The point of control is the price with the most volume. The value area holds about 70% of the volume.
-volume profile :: Volume profile shows traded volume at each price level instead of each time period.
-auction market theory :: Auction Market Theory says markets move to find prices where buyers and sellers agree, rotating between balance (range) and imbalance (trend).
-efficient market hypothesis; emh :: The EMH says prices already reflect all available information, so consistently beating the market is not possible except by luck or by taking extra risk.
-random walk theory; random walk :: Random Walk Theory says price changes are random and cannot be predicted from past prices.
-adaptive market hypothesis; amh :: The AMH, by Andrew Lo, says market efficiency changes over time as participants adapt, like evolution.
-modern portfolio theory; mpt :: MPT, by Harry Markowitz, says investors can reduce risk for a given return by diversifying across assets that are not perfectly correlated.
-behavioral finance; behavioural finance :: Behavioural finance studies how psychology and biases lead investors to make irrational decisions.
-prospect theory :: Prospect Theory, by Kahneman and Tversky, shows people feel losses more strongly than equal gains, which is why traders hold losers and sell winners too early.
-loss aversion :: Loss aversion is feeling the pain of a loss about twice as strongly as the pleasure of an equal gain.
-confirmation bias :: Confirmation bias is seeking information that supports your existing view and ignoring what contradicts it.
-recency bias :: Recency bias is giving too much weight to recent events.
-gamblers fallacy; gambler's fallacy :: The gambler's fallacy is believing a streak makes the opposite result more likely, like expecting a win after several losses. Each trade is independent.
-sunk cost fallacy :: The sunk cost fallacy is staying in a losing trade because of what you have already lost.
-herd mentality; herd behavior; herding :: Herd mentality is following the crowd instead of your own analysis, which fuels bubbles and crashes.
-disposition effect :: The disposition effect is selling winners too early and holding losers too long.
-anchoring :: Anchoring is relying too heavily on the first piece of information, like your entry price.
-revenge trading :: Revenge trading is trying to win back a loss quickly with oversized or impulsive trades.
-overtrading :: Overtrading is taking too many trades, or trades that are too large, usually from boredom, emotion or chasing.
-fomo; fear of missing out :: FOMO is fear of missing out: entering a trade late because you are afraid to miss a move.
-fud :: FUD is fear, uncertainty and doubt: negative news or rumours that push people to sell.
-fear and greed index :: The Fear and Greed Index measures market sentiment from extreme fear to extreme greed.
-black swan; black swan theory :: A black swan is a rare, unpredictable event with huge impact, a term from Nassim Taleb.
-mean reversion :: Mean reversion is the idea that price tends to return to its average after moving far from it.
-momentum; momentum trading :: Momentum is the speed and strength of a price move. Momentum trading buys what is rising and sells what is falling, expecting it to continue.
-trend following :: Trend following trades in the direction of the trend and holds until the trend ends.
-breakout trading :: Breakout trading enters when price breaks above resistance or below support.
-range trading :: Range trading buys near support and sells near resistance in a sideways market.
-news trading :: News trading trades the price reaction to economic releases and news. It is fast and volatile.
-scalping :: Scalping is very short-term trading, holding for seconds to minutes to take small profits.
-day trading :: Day trading means opening and closing trades within the same day.
-swing trading :: Swing trading means holding trades for days to weeks to catch bigger price swings.
-position trading :: Position trading means holding trades for weeks to months based on long-term trends.
-grid trading :: Grid trading places buy and sell orders at fixed steps above and below price to profit from oscillation. It is risky in strong trends.
-arbitrage :: Arbitrage is buying and selling the same asset in different markets to profit from price differences.
-algorithmic trading; algo trading; algo; trading bot :: Algorithmic trading uses programs to place trades automatically by rules.
-high frequency trading; hft :: HFT is algorithmic trading with extremely fast execution, thousands of orders per second.
-copy trading; social trading :: Copy trading automatically copies the trades of another trader.
-martingale :: A martingale doubles position size after each loss to recover in one win. A long losing streak can wipe out an account.
-anti martingale :: Anti-martingale increases size after wins and cuts size after losses.
-kelly criterion :: The Kelly Criterion gives the optimal fraction of capital to risk: W minus (1 minus W) divided by R, where W is the win probability and R is the win-to-loss ratio.
-risk of ruin :: Risk of ruin is the probability of losing enough capital that you can no longer trade.
-position sizing; position size :: Position sizing is deciding how big each trade should be so that a stop loss hit costs only a set percentage of your account.
-risk per trade :: Risk per trade is the amount you accept to lose on one trade, commonly 1 to 2 percent of the account.
-1% rule; 2% rule; 1 percent rule; one percent rule; 2 percent rule :: The 1% (or 2%) rule says never risk more than 1 to 2 percent of your account on a single trade.
-risk reward; risk reward ratio; risk to reward; rr :: Risk-reward ratio compares what you risk to what you aim to make. Risking $1 to make $3 is 1:3.
-r multiple; r multiples :: An R multiple measures a trade result in units of initial risk. Making twice your risk is +2R and losing your full stop is -1R.
-win rate; winrate :: Win rate is the percentage of trades that end in profit. It only means something together with average win and loss size.
-expectancy :: Expectancy is the average amount you expect to win or lose per trade: (win rate x average win) minus (loss rate x average loss).
-profit factor :: Profit factor is gross profit divided by gross loss. Above 1 means profitable and above 1.5 is generally seen as good.
-drawdown :: Drawdown is the drop from an account's peak value to its lowest point afterwards, usually shown as a percentage.
-max drawdown; maximum drawdown :: Max drawdown is the largest peak-to-trough fall in account value over a period, shown as a percentage.
-recovery factor :: Recovery factor is net profit divided by maximum drawdown.
-sharpe ratio :: The Sharpe ratio measures return per unit of risk (volatility). Above 1 is generally considered good.
-sortino ratio :: The Sortino ratio is like Sharpe but counts only downside volatility.
-calmar ratio :: The Calmar ratio is annual return divided by maximum drawdown.
-value at risk; var :: Value at Risk estimates the largest loss likely over a period at a given confidence level, such as 95%.
-diversification :: Diversification is spreading money across different assets to reduce risk.
-correlation :: Correlation shows how two assets move relative to each other, from -1 (opposite) to +1 (together).
-beta :: Beta shows how much an asset moves relative to the market. Beta above 1 means it moves more than the market.
-alpha :: Alpha is return above what the market or benchmark delivers.
-standard deviation :: Standard deviation measures how spread out prices or returns are. It is a common volatility measure.
-volatility :: Volatility is how much and how fast a price moves. High volatility means bigger swings, more risk and more opportunity.
-implied volatility; iv :: Implied volatility is the market's expectation of future volatility, derived from option prices.
-vix; fear index :: The VIX measures expected 30-day volatility of the S&P 500 from option prices. It is nicknamed the fear index.
-backtesting; backtest :: Backtesting is testing a strategy on historical data to see how it would have performed.
-forward testing :: Forward testing runs a strategy in real time on a demo or small live account after backtesting.
-overfitting; curve fitting :: Overfitting is tuning a strategy so closely to past data that it fits noise and fails in live trading.
-edge; trading edge :: An edge is a repeatable advantage that gives positive expectancy over many trades.
-sample size :: Sample size is the number of trades used to judge a strategy. Small samples can mislead.
-trading plan :: A trading plan is a written set of rules covering what you trade, entries, exits, risk and routine.
-trading journal :: A trading journal is a record of every trade with reasons, results and emotions, used to learn from mistakes.
-moving average; ma :: A moving average is the average of price over a set number of periods. It smooths price to show the trend.
-sma; simple moving average :: The SMA is the plain average of closing prices over a set number of periods.
-ema; exponential moving average :: The EMA gives more weight to recent prices, so it reacts faster than an SMA.
-golden cross :: A golden cross is when a shorter moving average (usually the 50) crosses above a longer one (usually the 200), seen as bullish.
-death cross :: A death cross is when a shorter moving average crosses below a longer one, seen as bearish.
-macd :: MACD is the difference between a 12 and a 26 period EMA, with a 9 period EMA signal line. Crossovers and the histogram show momentum shifts.
-rsi; relative strength index :: RSI is a momentum oscillator from 0 to 100. Above 70 is usually overbought and below 30 oversold. The default period is 14.
-stochastic; stochastic oscillator :: The stochastic oscillator compares the closing price to its range over a period, from 0 to 100. Above 80 is overbought and below 20 is oversold.
-bollinger bands :: Bollinger Bands are a moving average (usually 20) with bands two standard deviations above and below. They widen in high volatility and narrow when quiet.
-atr; average true range :: ATR measures volatility as the average range of price per period. It is often used to set stop loss distance.
-adx; average directional index :: ADX measures trend strength, not direction. Above 25 suggests a strong trend and below 20 a weak one.
-cci; commodity channel index :: CCI measures how far price is from its average. Readings above +100 or below -100 are seen as extremes.
-williams %r; williams r :: Williams %R is an oscillator from 0 to -100. Above -20 is overbought and below -80 is oversold.
-parabolic sar; psar; sar :: Parabolic SAR places dots above or below price to show trend direction and possible stop levels. The dots flip when the trend reverses.
-vwap :: VWAP is the volume weighted average price for the day. Institutions use it as a benchmark.
-obv; on balance volume :: OBV adds volume on up days and subtracts it on down days to show buying or selling pressure.
-pivot points :: Pivot points are levels calculated from the previous period's high, low and close that act as support and resistance.
-divergence :: Divergence is when price and an indicator move in opposite directions, hinting that momentum is fading.
-bullish divergence :: Bullish divergence is when price makes a lower low but the indicator makes a higher low, hinting at a possible rise.
-bearish divergence :: Bearish divergence is when price makes a higher high but the indicator makes a lower high, hinting at a possible fall.
-hidden divergence :: Hidden divergence signals trend continuation. In an uptrend, price makes a higher low while the indicator makes a lower low.
-overbought; oversold :: Overbought means price rose too far too fast and may pull back. Oversold means it fell too far and may bounce. In strong trends, both can last a long time.
-oscillator :: An oscillator is an indicator that moves between fixed bounds to show momentum, like RSI.
-lagging indicator; leading indicator :: A lagging indicator, like a moving average, confirms moves after they start. A leading indicator, like RSI, tries to signal moves before they happen.
-volume :: Volume is the number of units traded in a period. High volume confirms moves.
-open interest :: Open interest is the total number of open futures or options contracts that have not been settled.
-order book; depth of market; dom; level 2 :: The order book lists pending buy and sell orders at each price. Depth of market shows their size.
-order flow; footprint chart :: Order flow studies the actual buy and sell orders executed at each price to read pressure.
-contango; backwardation :: Contango is when futures prices are higher than the spot price. Backwardation is when they are lower.
-candlestick; candle; candlesticks :: A candlestick shows one period's open, high, low and close price in a single bar.
-bullish candle; green candle :: A bullish candle closes higher than it opened.
-bearish candle; red candle :: A bearish candle closes lower than it opened.
-wick; shadow; tail :: A wick is the thin line above or below a candle's body showing the high or low reached.
-candle body; body :: The body is the thick part of a candle between the open and close.
-ohlc :: OHLC stands for open, high, low and close, the four prices of each candle.
-doji :: A doji has almost equal open and close, giving a very small body. It shows indecision.
-dragonfly doji; gravestone doji; long legged doji :: A dragonfly doji has a long lower wick and hints at a bullish reversal at lows. A gravestone doji has a long upper wick and hints at a bearish reversal at highs.
-hammer :: A hammer has a small body at the top and a long lower wick, at least twice the body, after a fall. It hints at a bullish reversal.
-inverted hammer :: An inverted hammer has a small body at the bottom and a long upper wick after a fall. It hints at a bullish reversal and needs confirmation.
-hanging man :: A hanging man looks like a hammer but appears after a rise. It hints at a bearish reversal.
-shooting star :: A shooting star has a small body at the bottom and a long upper wick after a rise. It hints at a bearish reversal.
-pin bar :: A pin bar is a candle with a long wick and a small body, showing rejection of a price level.
-marubozu :: A marubozu is a candle with no or almost no wicks, showing strong momentum in one direction.
-spinning top :: A spinning top has a small body with wicks on both sides, showing indecision.
-engulfing; bullish engulfing; bearish engulfing :: An engulfing pattern is when the second candle's body completely covers the previous one. Bullish engulfing after a fall hints at a rise and bearish engulfing after a rise hints at a fall.
-harami :: A harami is a small candle contained within the previous large candle's body, showing slowing momentum and a possible reversal.
-morning star; evening star :: A morning star is a three-candle bullish reversal at lows. An evening star is its bearish counterpart at highs.
-three white soldiers; three black crows :: Three white soldiers are three long bullish candles in a row, a bullish reversal. Three black crows are three long bearish candles in a row, a bearish reversal.
-piercing line; dark cloud cover :: A piercing line is a bullish two-candle reversal where the second candle closes above the midpoint of the first. Dark cloud cover is the bearish version.
-tweezer top; tweezer bottom :: Tweezers are two candles with the same high (top) or the same low (bottom), hinting at a reversal.
-inside bar :: An inside bar is a candle whose range is fully inside the previous candle's range. It shows consolidation and is often followed by a breakout.
-outside bar :: An outside bar is a candle that engulfs the previous candle's high and low.
-heikin ashi :: Heikin Ashi candles are calculated from averages to smooth price, making trends easier to see.
-renko :: A Renko chart is built from fixed-size bricks and ignores time.
-head and shoulders; head & shoulders :: Head and shoulders is a bearish reversal pattern with three peaks, the middle one (the head) highest. A break below the neckline confirms it.
-inverse head and shoulders :: Inverse head and shoulders is the bullish mirror of head and shoulders, with three troughs and the middle one lowest.
-neckline :: The neckline is the support or resistance line joining the lows (or highs) between the peaks of a head and shoulders.
-double top; double bottom :: A double top is when price hits resistance twice and fails, an M shape that is bearish. A double bottom is a W shape that is bullish.
-triple top; triple bottom :: A triple top or bottom is the same idea as a double top or bottom, with three touches.
-cup and handle :: Cup and handle is a bullish continuation pattern: a rounded bottom (the cup) followed by a small pullback (the handle) before a breakout.
-ascending triangle; descending triangle; symmetrical triangle; triangle :: An ascending triangle has flat resistance and rising lows, usually breaking up. A descending triangle has flat support and falling highs, usually breaking down. A symmetrical triangle converges and can break either way.
-rising wedge; falling wedge; wedge :: A rising wedge is price rising in a narrowing channel and is usually bearish. A falling wedge is the opposite and usually bullish.
-flag; bull flag; bear flag :: A flag is a short, tilted consolidation after a sharp move (the pole), usually followed by continuation.
-pennant :: A pennant is a small symmetrical triangle after a sharp move, usually followed by continuation.
-dead cat bounce :: A dead cat bounce is a small temporary recovery after a big fall that then continues down.
-bull trap; bear trap :: A bull trap is a false breakout above resistance that traps buyers before price falls. A bear trap is a false breakdown below support that traps sellers before price rises.
-short squeeze :: A short squeeze is when price rises sharply and forces short sellers to buy back to cut losses, pushing price even higher.
-long squeeze :: A long squeeze is when price falls and forces leveraged longs to sell, pushing price even lower.
-pump and dump :: A pump and dump is a scheme where promoters hype an asset to raise its price, then sell to the buyers it attracted.
-whale; whales :: A whale is a holder with so much capital that their trades can move the price.
-liquidation :: Liquidation is the forced closing of a leveraged position when margin is not enough, common in crypto futures.
-funding rate :: The funding rate is a periodic payment between longs and shorts in perpetual futures that keeps the contract price close to spot.
-perpetual futures; perps; perpetual contract :: Perpetual futures are futures with no expiry date, popular in crypto, kept near spot by the funding rate.
-spot trading; spot market; spot :: Spot trading is buying or selling for immediate delivery at the current price.
-margin trading :: Margin trading is trading with borrowed funds from the broker or exchange.
-bitcoin; btc :: Bitcoin is the first and largest cryptocurrency, created in 2009 by Satoshi Nakamoto, with a fixed supply cap of 21 million coins.
-ethereum; eth; ether :: Ethereum is a blockchain with smart contracts, and ether (ETH) is its coin. It has used proof of stake since 2022.
-altcoin; altcoins :: An altcoin is any cryptocurrency other than Bitcoin.
-stablecoin; stablecoins :: A stablecoin is a crypto designed to hold a stable value, usually pegged to the US dollar, like USDT and USDC.
-cryptocurrency; crypto :: A cryptocurrency is a digital currency secured by cryptography and recorded on a blockchain.
-blockchain :: A blockchain is a shared ledger where transactions are recorded in linked blocks that are very hard to change.
-defi; decentralized finance :: DeFi is financial services built on blockchains with smart contracts instead of banks.
-smart contract; smart contracts :: A smart contract is a self-executing program on a blockchain that runs when its conditions are met.
-nft; nfts :: An NFT is a non-fungible token, a unique digital item recorded on a blockchain.
-mining; crypto mining :: Mining is the process of validating transactions and creating new blocks in proof of work, rewarded with coins.
-proof of work; pow :: Proof of work is a consensus method where miners compete to solve computational puzzles to add blocks, as in Bitcoin.
-proof of stake; pos :: Proof of stake is a consensus method where validators lock up coins as stake to be chosen to add blocks, as in Ethereum.
-staking :: Staking is locking coins to support a proof of stake network and earn rewards.
-gas fee; gas :: A gas fee is the fee paid to process a transaction on Ethereum and similar chains.
-wallet; crypto wallet :: A crypto wallet is a tool that stores the keys that give access to your crypto.
-cold wallet; hot wallet :: A hot wallet is connected to the internet. A cold wallet is kept offline, like a hardware wallet, and is safer for large amounts.
-seed phrase; recovery phrase :: A seed phrase is a list of 12 or 24 words that restores your wallet. Whoever has it controls your funds, so never share it.
-private key; public key :: A private key proves ownership of crypto and must stay secret. A public key (or the address made from it) can be shared to receive funds.
-cex; dex; centralized exchange; decentralized exchange :: A CEX is an exchange run by a company that holds your funds. A DEX is an exchange on a blockchain where you keep custody of your own funds.
-liquidity pool :: A liquidity pool is a pool of tokens locked in a smart contract so users can trade on a DEX. Providers earn fees.
-yield farming; liquidity mining :: Yield farming is lending or providing crypto to DeFi protocols to earn rewards.
-impermanent loss :: Impermanent loss is the loss liquidity providers face when token prices change compared to simply holding.
-airdrop :: An airdrop is a free distribution of tokens to wallets, often as a promotion.
-ico; ido; ieo :: An ICO, IDO or IEO is a way for a crypto project to sell new tokens to raise money.
-tokenomics :: Tokenomics is the supply, distribution and incentives of a token.
-circulating supply; total supply; max supply :: Circulating supply is the coins in public hands. Total supply is all existing coins minus burned ones. Max supply is the cap that will ever exist.
-market cap; market capitalization :: Market cap is the price of one coin or share times the circulating supply.
-btc dominance; bitcoin dominance :: Bitcoin dominance is Bitcoin's share of the total crypto market cap.
-halving; bitcoin halving; btc halving :: Bitcoin halving cuts the mining reward in half about every four years (every 210,000 blocks), slowing new supply.
-hodl :: HODL means holding crypto through volatility instead of selling. It started as a misspelling of hold.
-dyor :: DYOR means do your own research.
-rug pull :: A rug pull is a scam where developers drain funds or abandon a project after raising money.
-ath; all time high :: ATH is the all-time high, the highest price an asset has ever reached.
-atl; all time low :: ATL is the all-time low, the lowest price an asset has ever reached.
-burn; token burn :: A token burn is permanently removing tokens from circulation.
-layer 2; l2 :: A layer 2 is a network built on top of a blockchain to make transactions faster and cheaper.
-fork; hard fork; soft fork :: A fork is a change to a blockchain's rules. A hard fork is not backward compatible and can split the chain in two.
-satoshi; sat; sats :: A satoshi is the smallest unit of Bitcoin, one hundred millionth of a BTC (0.00000001).
-memecoin; meme coin :: A memecoin is a coin based on a joke or trend, like Dogecoin. It is driven by hype and very high risk.
-kyc :: KYC means know your customer, the identity verification exchanges require.
-"""
-
-def _gn(s):
-    s = s.lower().replace("\u2019", "'").replace("&", " and ").replace("'", "")
-    s = re.sub(r"[^a-z0-9\s]", " ", s)
-    return re.sub(r"\s+", " ", s).strip()
-
-GLOSSARY = {}
-for _line in GL_TEXT.strip().splitlines():
-    if "::" not in _line:
-        continue
-    _al, _txt = _line.split("::", 1)
-    _txt = _txt.strip()
-    for _k in _al.split(";"):
-        _k = _gn(_k)
-        if _k:
-            GLOSSARY[_k] = _txt
-
-_GL_LEAD = re.compile(
-    r"^(?:what do (?:you|we|they|people) mean by|what do you understand by|what does|what are|what is|whats|"
-    r"how does|how do|how is|define|explain(?: to me)?(?: what)?(?: is| are| does)?|"
-    r"meaning of|definition of|tell me about|describe|can you explain|please explain|explain me)\s+"
-    r"(?:an |a |the )?(.+)$")
-_GL_TAIL = re.compile(r"\s+(?:mean|means|meaning|stand for|stands for|work|works|in trading|in forex|in crypto|"
-                      r"in stocks|in the market|in markets|in finance|exactly|actually|really|again)$")
-_GL_DROP = re.compile(r"\s+(?:theory|pattern|indicator|strategy|concept|principle|method|technique|"
-                      r"candle|candlestick|formation)$")
-_GL_DIFF = re.compile(r"(?:difference|differences) between (?:an |a |the )?(.+?) (?:and|vs|versus) (?:an |a |the )?(.+)$")
-_GL_VS = re.compile(r"^(?:an |a |the )?(.+?) (?:vs|versus) (?:an |a |the )?(.+)$")
-_GL_BARE_SKIP = {"btc", "eth", "bitcoin", "ethereum", "dxy", "vix", "long", "short", "stock", "stocks",
-                 "index", "bond", "bonds", "options", "option", "call", "put", "pair", "pairs", "spot"}
-
-def _gl_clean(c):
-    for _ in range(3):
-        n = _GL_TAIL.sub("", c)
-        if n == c:
-            break
-        c = n
-    return c.strip()
-
-def _gl_find(c):
-    c = c.strip()
-    if not c:
-        return None
-    vs = [c, c[:-1] if c.endswith("s") else c + "s"]
-    for v in list(vs):
-        d = _GL_DROP.sub("", v)
-        if d != v:
-            vs.append(d)
-    for v in vs:
-        for suf in ("", " theory", " pattern", " indicator", " strategy", " concept", " method"):
-            if (v + suf) in GLOSSARY:
-                return v + suf
-    return None
-
-def _gl_name(x):
-    x = _gl_clean(x)
-    return x.upper() if len(x) <= 4 else x.title()
-
-def glossary_answer(text):
-    first = (text.strip().splitlines() or [""])[0]
-    t = _gn(first)
-    if not t:
-        return None
-    m = _GL_DIFF.search(t) or _GL_VS.match(t)
-    if m:
-        a = _gl_find(_gl_clean(m.group(1)))
-        b = _gl_find(_gl_clean(m.group(2)))
-        if a and b and GLOSSARY[a] != GLOSSARY[b]:
-            return f"{_gl_name(m.group(1))}: {GLOSSARY[a]}\n{_gl_name(m.group(2))}: {GLOSSARY[b]}"
-        return None
-    m = _GL_LEAD.match(t)
-    if m:
-        cand = _gl_clean(m.group(1))
-    elif len(t.split()) <= 4 and t not in _GL_BARE_SKIP:
-        cand = t
-    else:
-        return None
-    k = _gl_find(cand)
-    return GLOSSARY[k] if k else None
-
-CALC_SYSTEM = (
-    "Extract numbers from a trading profit question into JSON. Reply ONLY with JSON like "
-    '{"calc":true,"winrate":<percent number>,"trades":<number>,"win_size":<number or null>,'
-    '"loss_size":<number or null>,"rr":<reward to risk ratio as a number or null>,'
-    '"risk_amount":<money risked per trade or null>,"risk_pct":<percent of balance risked per trade or null>,'
-    '"balance":<starting balance or null>,"unit":"$" or "pips" or "R" or ""}. '
-    "win_size and loss_size are the average win and average loss per trade. A ratio of 1:2 means rr 2. "
-    'If it is not a win-rate profit question, or numbers are missing, reply ONLY {"calc":false}.'
-)
-CALC_TRIGGER = re.compile(r"win\s*-?\s*rate|winning\s+(?:rate|percentage)|%\s*win", re.I)
-CALC_WORDS = re.compile(r"profit|loss|p\s*&\s*l|pnl|net|balance|account|earn|make|gain|result|return", re.I)
-
-def calc_profit(p):
-    def num(k):
-        v = p.get(k)
-        try:
-            return None if v is None else float(v)
-        except (TypeError, ValueError):
-            return None
-    w, n = num("winrate"), num("trades")
-    if w is None or n is None or n <= 0:
-        return None
-    w = w / 100 if w > 1 else w
-    if not 0 <= w <= 1:
-        return None
-    ws, ls, rr = num("win_size"), num("loss_size"), num("rr")
-    risk, rp, bal = num("risk_amount"), num("risk_pct"), num("balance")
-    unit = (p.get("unit") or "").strip()
-    if risk is None and rp is not None and bal is not None:
-        risk = bal * rp / 100
-        unit = unit or "$"
-    if ls is None and risk is not None:
-        ls = risk
-    if ws is None and rr is not None and ls is not None:
-        ws = rr * ls
-    if ls is None and ws is not None and rr:
-        ls = ws / rr
-    if ws is None and ls is None and rr is not None:
-        ws, ls, unit = rr, 1.0, "R"
-    if ws is None or ls is None:
-        return None
-    wins = n * w
-    losses = n - wins
-    profit = wins * ws - losses * ls
-    if unit == "$":
-        amt = ("-" if profit < 0 else "") + f"${abs(profit):,.2f}"
-    elif unit == "R":
-        amt = f"{profit:,.2f}R"
-    else:
-        amt = f"{profit:,.2f} {unit}".strip()
-    return f"Net result: {amt} ({wins:g} wins, {losses:g} losses; fixed size, no compounding)"
-
-def calc_answer(text):
-    if not (CALC_TRIGGER.search(text) and CALC_WORDS.search(text)):
-        return None
-    out = ai(CALC_SYSTEM, [], text, None, 0, False, 250)
-    m = re.search(r"\{.*\}", out or "", re.S)
-    if not m:
-        return None
-    try:
-        p = json.loads(m.group(0))
-    except Exception:
-        return None
-    if not p.get("calc"):
-        return None
-    return calc_profit(p)
-
-WHY_SYSTEM = (
-    "You are a trading assistant. Today is {date}. Use Google Search to find the most recent reason "
-    "for the market move being asked about. Answer in at most 2 short sentences. Name the main driver(s) "
-    "and use words like 'likely' or 'mainly', because market moves have no single certain cause. "
-    "No links, no lists."
-)
-WHY_RE = re.compile(r"\b(why|reason|cause|behind|explain)\b", re.I)
-ASSET_RE = re.compile(r"\b(btc|bitcoin|eth|ethereum|crypto|gold|xau|silver|oil|crude|market|stocks?|"
-                      r"nasdaq|dollar|dxy|usd|altcoins?|solana|xrp)\b", re.I)
-MOVE_RE = re.compile(r"\b(declin\w*|drop\w*|fall\w*|fell|crash\w*|dump\w*|down|slump\w*|plung\w*|"
-                     r"pump\w*|rall\w*|surg\w*|rise|rose|rising|jump\w*|spik\w*|increas\w*)\b", re.I)
-
-def why_answer(text):
-    if not (WHY_RE.search(text) and ASSET_RE.search(text) and MOVE_RE.search(text)):
-        return None
-    if WHY_WAIT <= 0:
-        return None
-    sysm = WHY_SYSTEM.replace("{date}", datetime.now(TZ).strftime("%Y-%m-%d"))
-    f = POOL.submit(gem, MODEL, sysm, [], text, None, 0, True, 250)
-    try:
-        r = f.result(timeout=WHY_WAIT)
-    except Exception:
-        r = None
-    return r[0] if r else None
-
 def answer_question(text):
-    try:
-        a = glossary_answer(text)
-        if a:
-            return a
-    except Exception as e:
-        print("glossary error:", e)
     try:
         a = table_answer(text)
         if a:
             return a
     except Exception as e:
         print("table answer error:", e)
-    try:
-        a = calc_answer(text)
-        if a:
-            return a
-    except Exception as e:
-        print("calc error:", e)
-    try:
-        a = why_answer(text)
-        if a:
-            return a
-    except Exception as e:
-        print("why error:", e)
     if re.search(r"\b(price|high|low|open|close|range|pip|pips|move|moved|candle|"
                  r"gold|xau|xag|eur|usd|gbp|jpy|chf|aud|nzd|cad|btc|eth|oil|nas|"
                  r"us30|ustec|spx|dxy)\b", text, re.I) and "?" in text:
@@ -1295,13 +776,10 @@ threading.Thread(
     daemon=True).start()
 
 client = TelegramClient(StringSession(SESSION), API_ID, API_HASH)
-try:
-    client2 = TelegramClient(StringSession(SESSION_2), API_ID, API_HASH) if SESSION_2 else None
-except Exception as e:
-    print("SESSION_STRING_2 invalid, running with account 1 only:", e, flush=True)
-    client2 = None
+client2 = TelegramClient(StringSession(SESSION_2), API_ID, API_HASH) if SESSION_2 else None
+bot_client = TelegramClient(StringSession(BOT_SESSION), API_ID, API_HASH)
 
-# ---------------- saved settings ----------------
+# ---------------- saved settings and memory ----------------
 
 async def find_saved(cl, prefix):
     for kw in ({"search": prefix, "limit": 30}, {"limit": 500}):
@@ -1312,6 +790,46 @@ async def find_saved(cl, prefix):
         except Exception:
             pass
     return None
+
+async def load_memory():
+    global mem_msg
+    m = await find_saved(client, "MEMORY:")
+    if m and m.file:
+        try:
+            data = await m.download_media(bytes)
+            memory.update(json.loads(data.decode()))
+            mem_msg = m
+        except Exception:
+            pass
+
+async def save_memory():
+    global mem_msg
+    f = io.BytesIO(json.dumps(memory).encode())
+    f.name = "memory.json"
+    new = await client.send_file("me", f, caption="MEMORY: do not delete")
+    if mem_msg:
+        try:
+            await mem_msg.delete()
+        except Exception:
+            pass
+    mem_msg = new
+
+async def memory_saver():
+    global mem_dirty
+    while True:
+        await asyncio.sleep(60)
+        if mem_dirty:
+            mem_dirty = False
+            try:
+                await save_memory()
+            except Exception:
+                mem_dirty = True
+
+def trim(hist):
+    hist = hist[-MAX_MEM:]
+    while hist and hist[0]["role"] != "user":
+        hist = hist[1:]
+    return hist
 
 # ---------------- Telegram data center and speed check ----------------
 
@@ -1619,24 +1137,71 @@ make_userbot(client, "1")
 if client2:
     make_userbot(client2, "2")
 
+# ---------------- VINCEY: the girlfriend bot ----------------
+
+@bot_client.on(events.NewMessage(incoming=True))
+async def vincey(event):
+    if not event.is_private:
+        return
+    cid = str(event.chat_id)
+    t = (event.raw_text or "").strip()
+    low = t.lower()
+    if low.startswith("/start"):
+        await event.reply("Hi love, it's Vincey. What's on your mind? 💕")
+        return
+    if low.startswith("/reset"):
+        memory.pop(cid, None)
+        touch()
+        await event.reply("Okay, fresh start, love. 💫")
+        return
+    img = await get_image(event)
+    if not t and not img[0]:
+        return
+    prompt = t or "Look at this image and react to it."
+    hist = memory.get(cid, [])
+    async with bot_client.action(event.chat_id, "typing"):
+        answer, links = await asyncio.to_thread(ai_full, VINCEY_SYSTEM, hist, prompt, img, 0.9, True, 800)
+    if not answer:
+        await event.reply("wait a minute")
+        return
+    entry = prompt + (" [sent an image]" if img[0] else "")
+    memory[cid] = trim(hist + [{"role": "user", "text": entry},
+                               {"role": "model", "text": answer}])
+    touch()
+    reply = answer[:3300]
+    if links:
+        reply += "\n\n🔗 Links:\n" + "\n".join(f"{i}. {ti}\n{u}" for i, (ti, u) in enumerate(links, 1))
+    await event.reply(reply[:4000], parse_mode=None, link_preview=False)
+    if t and not img[0] and WANT_IMG.search(t):
+        term = await asyncio.to_thread(
+            ai, "Reply with ONLY the 1 to 4 word subject to find a picture of. No other words.",
+            [], t, None, 0, False, 60)
+        found = await asyncio.to_thread(wiki_image, (term or t).strip()[:80])
+        if found:
+            data, title, page = found
+            f = io.BytesIO(data)
+            f.name = "photo.jpg"
+            await bot_client.send_file(event.chat_id, f, caption=f"📷 {title}\n{page}", parse_mode=None)
+        else:
+            await event.reply("I couldn't find a picture for that one, love. 💕")
+
 async def main():
     await client.start()
-    me = await client.get_me()
-    print("Account 1 logged in as:", me.first_name, flush=True)
     ok2 = False
     if client2:
         try:
             await client2.start()
-            me2 = await client2.get_me()
-            print("Account 2 logged in as:", me2.first_name, flush=True)
             ok2 = True
         except Exception as e:
-            print("account 2 failed to start:", e, flush=True)
+            print("account 2 failed to start:", e)
+    await bot_client.start(bot_token=BOT_TOKEN)
     for ld in loaders:
         try:
             await ld()
         except Exception as e:
             print("load error:", e)
+    await load_memory()
+    asyncio.create_task(memory_saver())
     threading.Thread(target=table_loop, daemon=True).start()
     if ok2:
         await asyncio.gather(client.run_until_disconnected(),
